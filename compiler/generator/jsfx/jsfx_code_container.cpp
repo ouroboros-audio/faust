@@ -167,12 +167,17 @@ void JSFXCodeContainer::produceClass()
              " x < 0 ? x + 4294967296 : x; \n"
              "); \n"
 
+             // The sum and the difference, signed (int32) or not (uint32) operands alike, brought
+             // back to [0, 4294967296), which int32 then reads as signed: a sum below
+             // -2147483648 wraps up as one above 2147483647 wraps down
              "function add32(x, y) ( \n"
-             " (x += y) >= 4294967296 ? x - 4294967296 : x; \n"
+             " x += y; \n"
+             " x >= 4294967296 ? x - 4294967296 : (x < 0 ? x + 4294967296 : x); \n"
              "); \n"
 
              "function sub32(x, y) ( \n"
-             " (x -= y) < 0 ? x + 4294967296 : x; \n"
+             " x -= y; \n"
+             " x >= 4294967296 ? x - 4294967296 : (x < 0 ? x + 4294967296 : x); \n"
              "); \n"
 
              "function mul32(x, y) local(a, b) ( \n"
@@ -182,6 +187,23 @@ void JSFXCodeContainer::produceClass()
              " b = y & 0xFFFF; \n"
              " y = ((((y / 65536)|0) * a + ((x / 65536)|0) * b) & 0xFFFF) * 65536 + a * b; \n"
              " y >= 4294967296 ? y - 4294967296 : y; \n"
+             "); \n"
+
+             // The C division of two integers: the quotient truncated toward zero (the real
+             // quotient of two 32-bit integers is exact enough for floor and ceil to see an
+             // integer quotient as one), -2147483648 / -1 wrapping, and 0 for a null divisor
+             "function div32(x, y) local(q) ( \n"
+             " x = int32(x); \n"
+             " y = int32(y); \n"
+             " y == 0 ? 0 : (q = x / y; int32(q < 0 ? ceil(q) : floor(q));); \n"
+             "); \n"
+
+             // The C remainder of two integers, with the sign of the dividend: EEL2's '%'
+             // computes it on the absolute values
+             "function rem32(x, y) ( \n"
+             " x = int32(x); \n"
+             " y = int32(y); \n"
+             " x < 0 ? -(x % y) : x % y; \n"
              "); \n"
 
              "function ftoi32(x) ( \n"
@@ -206,20 +228,52 @@ void JSFXCodeContainer::produceClass()
     *fOut << "/*\n"
           << " * Mathematical functions \n"
           << " */\n"
-          << "function exp2(arg) (pow(2, n)); \n"
-          << "function exp10(arg) (pow(10, n)); \n"
+          << "function exp2(arg) (pow(2, arg)); \n"
+          << "function exp10(arg) (pow(10, arg)); \n"
           << "function log2(x) (log(x) / log(2)); \n"
           << "function round(N) (0|(N+sign(N)*0.5)); \n"
-          << "function rint(x) (round(int32(x))); \n"
+          << "function rint(x) local(r, d) ( \n"
+          << " r = floor(x); \n"
+          << " d = x - r; \n"
+          << " ((d > 0.5) || ((d === 0.5) && (r - 2 * floor(r * 0.5) !== 0))) ? r += 1; \n"
+          << " r; \n"
+          << "); \n"
           << "function mod(a,b) (a%b); \n"
           << "function remainder(x,y) (\n"
-          << " x - (round(x/y)*y);\n"
+          << " x - (rint(x/y)*y);\n"
           << ");\n"
           << "function fmod(x,y) ( \n"
           << " y = abs(y); \n"
           << " res = remainder(abs(x), y); \n"
           << " (res < 0) ? res += y; \n"
           << " (x < 0) ? -res : res; \n"
+          << ");\n"
+          // Hyperbolic functions, computed from exp/log/sqrt
+          << "function sinh(x) ((exp(x) - exp(-x)) * 0.5); \n"
+          << "function cosh(x) ((exp(x) + exp(-x)) * 0.5); \n"
+          // exp of a non-positive argument only: no overflow, and exactly +/-1 for large |x|
+          << "function tanh(x) local(e) ( \n"
+          << " e = exp(-2 * abs(x)); \n"
+          << " sign(x) * (1 - e) / (1 + e); \n"
+          << ");\n"
+          << "function asinh(x) (sign(x) * log(abs(x) + sqrt(x * x + 1))); \n"
+          << "function acosh(x) (log(x + sqrt(x * x - 1))); \n"
+          << "function atanh(x) local(a) ( \n"
+          << " a = abs(x); \n"
+          << " sign(x) * 0.5 * log((1 + a) / (1 - a)); \n"
+          << ");\n"
+          // NaN tests built on '>=' only: a NaN operand makes it false on every EEL2 target,
+          // while '===' and '!==' answer differently (fcmp on aarch64, ucomisd on x86_64) and
+          // '<', '<=' and '==' (|x - y| < epsilon) answer true. EEL2 flushes to 0 every value
+          // it stores whose exponent is minimal or maximal (denormals, -0, inf and NaN): no
+          // variable holds an inf or a NaN, so these functions see one only when it is computed
+          // in their argument, and store nothing themselves.
+          << "function isnan(x) (x >= x ? 0 : 1); \n"
+          // inf - inf is a NaN, x - x is 0 for any finite x
+          << "function isinf(x) (x >= x ? ((x - x) >= (x - x) ? 0 : 1) : 0); \n"
+          // The sign of y, -0 included (1 / -0 is -inf); a NaN y counts as positive
+          << "function copysign(x, y) ( \n"
+          << " (y >= y && (y < 0 || 1 / y < 0)) ? -abs(x) : abs(x); \n"
           << ");\n";
 
     *fOut << "/* \n"
@@ -374,7 +428,7 @@ void JSFXCodeContainer::produceMetadata(int tabs)
     // key numbers
     for (const auto& i : gGlobal->gMetaDataSet) {
         if (i.first == tree("options")) {
-            for (set<Tree>::iterator j = i.second.begin(); j != i.second.end(); j++) {
+            for (set<Tree, treeorder>::iterator j = i.second.begin(); j != i.second.end(); j++) {
                 stringstream ss;
                 ss << **j;
                 string s;
@@ -403,7 +457,7 @@ void JSFXCodeContainer::produceMetadata(int tabs)
         } else {
             // But the "author" meta data is accumulated, the upper level becomes the main author
             // and sub-levels become "contributor"
-            for (set<Tree>::iterator j = i.second.begin(); j != i.second.end(); j++) {
+            for (set<Tree, treeorder>::iterator j = i.second.begin(); j != i.second.end(); j++) {
                 if (j == i.second.begin()) {
                     *fOut << "desc: " << *(i.first) << " " << **j << "\n";
                 } else {

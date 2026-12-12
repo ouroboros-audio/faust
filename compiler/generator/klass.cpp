@@ -32,24 +32,30 @@
 ***********************************************************************/
 
 #include <stdio.h>
+#include <algorithm>
+#include <cctype>
 #include <iostream>
 #include <list>
 #include <map>
+#include <regex>
 #include <sstream>
 #include <string>
 
 #include "Text.hh"
 #include "floats.hh"
+#include "xtendedCodegen.hh"
 #include "klass.hh"
 #include "recursivness.hh"
 #include "signals.hh"
 #include "uitree.hh"
+#include "global.hh"
 
 using namespace std;
 
 static int gTaskCount = 0;
 
 bool Klass::fNeedPowerDef = false;
+bool Klass::fNeedApproxRoundDef = false;
 
 /**
  * Store the loop used to compute a signal
@@ -88,7 +94,7 @@ void Klass::openLoop(Tree recsymbol, const string& size)
     // cerr << "\nOPEN REC LOOP(" << *recsymbol << ", " << size << ") ----> " << fTopLoop << endl;
 }
 
-void Klass::listAllLoopProperties(Tree sig, set<Loop*>& L, set<Tree>& visited)
+void Klass::listAllLoopProperties(Tree sig, set<Loop*>& L, set<Tree, treeorder>& visited)
 {
     if (visited.count(sig) == 0) {
         visited.insert(sig);
@@ -116,7 +122,7 @@ void Klass::closeLoop(Tree sig)
 
     // fix the missing dependencies
     set<Loop*> L;
-    set<Tree>  V;
+    set<Tree, treeorder>  V;
     listAllLoopProperties(sig, L, V);
     for (Loop* l : L) {
         fTopLoop->fBackwardLoopDependencies.insert(l);
@@ -219,21 +225,70 @@ void Klass::printAdditionalCode(ostream& fout)
     fout << "static inline int faustmini(int a, int b) { return (a < b) ? a : b; }" << endl;
     fout << "#endif" << endl;
 
+    // Int32 add/sub/mul must wrap in two's complement (the integer noise
+    // LCG relies on it) but signed overflow is undefined in C++ (clang -O2
+    // miscompiles), so int add/sub/mul render as these helpers, the same
+    // three as the cpp backend. The guard keeps multiple DSP classes in one
+    // translation unit legal.
+    fout << "#ifndef FAUST_INT_WRAP" << endl;
+    fout << "#define FAUST_INT_WRAP" << endl;
+    fout << "inline int faust_wrap_add(int a, int b) { return int((unsigned int)a + (unsigned "
+            "int)b); }"
+         << endl;
+    fout << "inline int faust_wrap_sub(int a, int b) { return int((unsigned int)a - (unsigned "
+            "int)b); }"
+         << endl;
+    fout << "inline int faust_wrap_mul(int a, int b) { return int((unsigned int)a * (unsigned "
+            "int)b); }"
+         << endl;
+    fout << "#endif" << endl;
+    // Int32 shifts and abs in a defined form, as the cpp backend
+    fout << "#ifndef FAUST_INT_SHIFT" << endl;
+    fout << "#define FAUST_INT_SHIFT" << endl;
+    fout << "inline int faust_wrap_shl(int a, int k) { return int((unsigned int)a << (k & 31)); }" << endl;
+    fout << "inline int faust_wrap_shr(int a, int k) { return a >> (k & 31); }" << endl;
+    fout << "inline int faust_wrap_ushr(int a, int k) { return int((unsigned int)a >> (k & 31)); }" << endl;
+    fout << "inline int faust_wrap_abs(int a) { return (a < 0) ? int(0u - (unsigned int)a) : a; }" << endl;
+    fout << "#endif" << endl;
+
+    // -ftz 2 tests the exponent bits of real values: memcpy reads them from
+    // any expression without breaking strict aliasing, and compiles to a move.
+    if (gGlobal->gFTZMode == 2) {
+        fout << "#ifndef FAUST_FLOAT_BITS" << endl;
+        fout << "#define FAUST_FLOAT_BITS" << endl;
+        fout << "#include <cstdint>" << endl;
+        fout << "#include <cstring>" << endl;
+        fout << "inline int faust_float_bits(float x) { int r; std::memcpy(&r, &x, sizeof(r)); "
+                "return r; }"
+             << endl;
+        fout << "inline int64_t faust_double_bits(double x) { int64_t r; std::memcpy(&r, &x, "
+                "sizeof(r)); return r; }"
+             << endl;
+        fout << "#endif" << endl;
+    }
+
+    // the real max and min (LES-NAN-DU-MAX-ET-DU-MIN)
+    xtendedCodegen::printMinMaxHelpers(fout);
+
+    if (fNeedApproxRoundDef) {
+        // -mapp : floor and ceil through the conversion to int, exact for |x| < 2^31 (the
+        // calls are emitted only there, see approxRound.hh)
+        fout << "#ifndef FAUSTAPPROXROUND" << endl;
+        fout << "#define FAUSTAPPROXROUND" << endl;
+        fout << "inline float faust_floor_approx(float x) { float r = float(int(x)); return (x == r) ? x : ((x >= 0.f) ? r : r - 1.f); }" << endl;
+        fout << "inline double faust_floor_approx(double x) { double r = double(int(x)); return (x == r) ? x : ((x >= 0.) ? r : r - 1.); }" << endl;
+        fout << "inline float faust_ceil_approx(float x) { float r = float(int(x)); return (x == r) ? x : ((x >= 0.f) ? r + 1.f : r); }" << endl;
+        fout << "inline double faust_ceil_approx(double x) { double r = double(int(x)); return (x == r) ? x : ((x >= 0.) ? r + 1. : r); }" << endl;
+        fout << "#endif" << endl;
+    }
+
     if (fNeedPowerDef) {
         // Add faustpower definition to C++ code
         fout << "#ifndef FAUSTPOWER" << endl;
         fout << "#define FAUSTPOWER" << endl;
         fout << "#include <cmath>" << endl;
 
-        fout << "template <int N> inline int faustpower(int x)              { return "
-                "faustpower<N/2>(x) * "
-                "faustpower<N-N/2>(x); } "
-             << endl;
-        fout << "template <> 	 inline int faustpower<0>(int x)            { return 1; }" << endl;
-        fout << "template <> 	 inline int faustpower<1>(int x)            { return x; }" << endl;
-        fout << "template <> 	 inline int faustpower<2>(int x)            { return x*x; }"
-             << endl;
-
+        // the powers of integers are products before the code (computeForm.cpp, integerPower)
         if (gGlobal->gFloatSize == 1) {
             fout << "template <int N> inline float faustpower(float x)            { return "
                     "faustpower<N/2>(x) * "
@@ -645,6 +700,102 @@ void Klass::printLoopGraphScalar(int n, ostream& fout)
 }
 
 /**
+ * A statement of the loop, or of the cone while a node of the cone is compiled (the settled
+ * regime) : a temporary of the cone is declared before the loop, where the cone and the loop read
+ * it, and written by the cone
+ */
+void Klass::addExecCode(const Statement& stmt)
+{
+    if (!fConeMode) {
+        fTopLoop->addExecCode(stmt);
+        return;
+    }
+    if (fConeUpdateMode) {
+        fConeUpdates.push_back(stmt);
+        return;
+    }
+    static const std::regex decl(R"(^\s*([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$)");
+    std::smatch             m;
+    const std::string&      code = stmt.code();
+    if (std::regex_match(code, m, decl)) {
+        addZone3(subst("$0 \t$1;", m[1].str(), m[2].str()));
+        fConeCode.push_back(Statement(stmt.condition(), subst("$0 = $1", m[2].str(), m[3].str())));
+        return;
+    }
+    fConeCode.push_back(stmt);
+}
+
+/**
+ * The cone of the settled regime mentions vname (a whole word)
+ */
+bool Klass::coneMentions(const std::string& vname) const
+{
+    const std::regex w("\\b" + vname + "\\b");
+    for (const auto& st : fConeCode) {
+        if (std::regex_search(st.code(), w)) {
+            return true;
+        }
+    }
+    for (const auto& st : fConeUpdates) {
+        if (std::regex_search(st.code(), w)) {
+            return true;
+        }
+    }
+    for (const auto& l : fConeHead) {
+        if (std::regex_search(l, w)) {
+            return true;
+        }
+    }
+    for (const auto& l : fConeTests) {
+        if (std::regex_search(l, w)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * The scalar loop under the settled regime (InstructionsCompiler::finishSettledRegime, in C and
+ * C++) : the cone once, the test of every smoother, then the loop without the cone for a settled
+ * block, or with the updates of the smoothers and the cone at the head of its body
+ */
+void Klass::printSettledLoops(int n, ostream& fout)
+{
+    if (fConeCode.empty() && fConeUpdates.empty()) {
+        printLoopGraphScalar(n, fout);
+        return;
+    }
+    for (const auto& l : fConeHead) {
+        tab(n, fout);
+        fout << l;
+    }
+    for (const auto& st : fConeCode) {
+        tab(n, fout);
+        fout << st.code();
+    }
+    std::string moving;
+    for (const auto& t : fConeTests) {
+        moving += (moving.empty() ? "" : " | ") + t;
+    }
+    tab(n, fout);
+    fout << "int iSettled = " << (moving.empty() ? "0" : "!(" + moving + ")") << ";";
+    if (getenv("FAUST_SETTLED_COUNT")) {
+        tab(n, fout);
+        fout << "iSettledBlocks += iSettled;";
+    }
+    tab(n, fout);
+    fout << "if (iSettled) {";
+    fTopLoop->printoneln(n + 1, fout);
+    tab(n, fout);
+    fout << "} else {";
+    std::list<Statement> head = fConeUpdates;
+    head.insert(head.end(), fConeCode.begin(), fConeCode.end());
+    fTopLoop->printoneln(n + 1, fout, &head);
+    tab(n, fout);
+    fout << "}";
+}
+
+/**
  * returns true if all the loops are non recursive
  */
 static bool nonRecursiveLevel(const lset& L)
@@ -906,7 +1057,7 @@ void Klass::println(int n, ostream& fout)
          << "return " << fNumOutputs << "; }";
 
     tab(n + 1, fout);
-    fout << "static void classInit(int sample_rate) {";
+    fout << "static void classInit(int" << (fStaticInitCode.empty() ? "" : " sample_rate") << ") {";
     printlines(n + 2, fStaticInitCode, fout);
     tab(n + 1, fout);
     fout << "}";
@@ -1022,6 +1173,8 @@ void Klass::println(int n, ostream& fout)
         fout << "#define FAUST_ACTIVES " << fNumActives;
         tab(n + 1, fout);
         fout << "#define FAUST_PASSIVES " << fNumPassives;
+        tab(n + 1, fout);
+        fout << "#define FAUST_SOUNDFILES " << fNumSoundfiles;
         printlines(n + 1, fUIMacro, fout);
         tab(n, fout);
         fout << "#endif" << endl;
@@ -1039,6 +1192,11 @@ void Klass::printComputeMethod(int n, ostream& fout)
         printComputeMethodScheduler(n, fout);
     } else if (gGlobal->gOpenMPSwitch) {
         printComputeMethodOpenMP(n, fout);
+    } else if (gGlobal->optionApplies(global::ScopedOption::kLoopSplit)) {
+        // super-node emission builds its own inner loops and handles partial
+        // chunks itself: it needs the scalar-block skeleton (whose Zone3Post
+        // carries the buffer shifts) even under -vec
+        printComputeMethodScalarBlock(n, fout);
     } else if (gGlobal->gVectorSwitch) {
         switch (gGlobal->gVectorLoopVariant) {
             case 0:
@@ -1058,8 +1216,272 @@ void Klass::printComputeMethod(int n, ostream& fout)
     }
 }
 
+// ---- the call-sink pass ------------------------------------------------
+// A libm call scheduled early in the loop body keeps every later-defined
+// value live across the call, and the AArch64 convention makes nearly all
+// NEON registers caller-saved : each such live is a spill/reload pair
+// around the call, per sample, on the carried chains (granulator : the
+// SAME expf with the SAME arguments costs 10.6 ns/sample emitted early
+// against 2.3 emitted late). The pass sinks each unconditional
+// libm-defining temp, together with the pure temps chained on it, down
+// to its first real consumer ; any statement writing one of the group's
+// inputs is a barrier. String-level like its neighbours above : verify
+// everything or move nothing.
+
+static const char* kLibmNames[] = {"expf", "logf", "log10f", "powf", "tanf", "sinf", "cosf",
+                                   "tanhf", "sinhf", "coshf", "asinf", "acosf", "atanf",
+                                   "atan2f", "fmodf", "remainderf", "exp", "log", "log10",
+                                   "pow", "tan", "sin", "cos", "tanh", "sinh", "cosh",
+                                   "asin", "acos", "atan", "atan2", "fmod", "remainder"};
+
+static bool hasLibmCall(const std::string& code)
+{
+    for (const char* name : kLibmNames) {
+        size_t len = strlen(name);
+        size_t p   = 0;
+        while ((p = code.find(name, p)) != std::string::npos) {
+            bool bounded = (p == 0) || (!isalnum((unsigned char)code[p - 1]) && code[p - 1] != '_');
+            if (bounded && p + len < code.size() && code[p + len] == '(') {
+                return true;
+            }
+            p += len;
+        }
+    }
+    return false;
+}
+
+// A real power of a constant integer exponent, faustpower<k>(float(x)) or
+// faustpower<k>(double(x)) (powprim.hh), replaces the libm pow the pass sank
+// before (LA-PUISSANCE) : sunk like it, its statement keeps the place it had,
+// where an early cheap temp read at the end of the body stays live across
+// every call between (oneSourceToStereo, g++ : 50 ns/sample against 42.5).
+// It is no call : the choice of the flat loop does not count it.
+static bool hasRealIntegerPower(const std::string& code)
+{
+    size_t p = 0;
+    while ((p = code.find("faustpower<", p)) != std::string::npos) {
+        size_t q = code.find(">(", p);
+        if (q != std::string::npos &&
+            (code.compare(q + 2, 6, "float(") == 0 || code.compare(q + 2, 7, "double(") == 0)) {
+            return true;
+        }
+        p += 11;
+    }
+    return false;
+}
+
+static void collectIdents(const std::string& code, std::set<std::string>& out)
+{
+    size_t p = 0;
+    while (p < code.size()) {
+        if (isalpha((unsigned char)code[p]) || code[p] == '_') {
+            size_t q = p;
+            while (q < code.size() && (isalnum((unsigned char)code[q]) || code[q] == '_')) {
+                q++;
+            }
+            out.insert(code.substr(p, q - p));
+            p = q;
+        } else {
+            p++;
+        }
+    }
+}
+
+// accepts "[type \t]IDENT[optional [..]] = ..." ; lhs receives IDENT
+static bool parseWriteTarget(const std::string& code, std::string& lhs, bool& isDecl)
+{
+    size_t p = 0;
+    while (p < code.size() && isspace((unsigned char)code[p])) {
+        p++;
+    }
+    isDecl = false;
+    for (const char* ty : {"float", "double", "int"}) {
+        size_t len = strlen(ty);
+        if (code.compare(p, len, ty) == 0 && p + len < code.size() &&
+            isspace((unsigned char)code[p + len])) {
+            p += len;
+            while (p < code.size() && isspace((unsigned char)code[p])) {
+                p++;
+            }
+            isDecl = true;
+            break;
+        }
+    }
+    size_t q = p;
+    while (q < code.size() && (isalnum((unsigned char)code[q]) || code[q] == '_')) {
+        q++;
+    }
+    if (q == p) {
+        return false;
+    }
+    lhs = code.substr(p, q - p);
+    if (q < code.size() && code[q] == '[') {
+        int depth = 1;
+        q++;
+        while (q < code.size() && depth) {
+            if (code[q] == '[') {
+                depth++;
+            }
+            if (code[q] == ']') {
+                depth--;
+            }
+            q++;
+        }
+        isDecl = false;  // an indexed write is a store, never a fresh temp
+    }
+    while (q < code.size() && isspace((unsigned char)code[q])) {
+        q++;
+    }
+    return q + 1 < code.size() && code[q] == '=' && code[q + 1] != '=';
+}
+
+void Klass::sinkExpensiveCalls()
+{
+    if (fTopLoop == nullptr) {
+        return;
+    }
+    std::vector<Statement> v(fTopLoop->fExecCode.begin(), fTopLoop->fExecCode.end());
+    bool restart = true;
+    int  guard   = 0;
+    while (restart && guard++ < 32) {
+        restart = false;
+        for (size_t i = 0; i < v.size() && !restart; i++) {
+            std::string lhs;
+            bool        isDecl;
+            if (!v[i].condition().empty() ||
+                !(hasLibmCall(v[i].code()) || hasRealIntegerPower(v[i].code())) ||
+                !parseWriteTarget(v[i].code(), lhs, isDecl) || !isDecl) {
+                continue;
+            }
+            std::vector<size_t>   group{i};
+            std::set<std::string> defs{lhs}, reads;
+            collectIdents(v[i].code(), reads);
+            reads.erase(lhs);
+            size_t stop = v.size();
+            for (size_t j = i + 1; j < v.size(); j++) {
+                std::set<std::string> mention;
+                collectIdents(v[j].code(), mention);
+                collectIdents(v[j].condition(), mention);
+                std::string tlhs;
+                bool        tdecl;
+                bool        parsed = parseWriteTarget(v[j].code(), tlhs, tdecl);
+                if (parsed && reads.count(tlhs)) {
+                    stop = j;  // writes one of our inputs : hard barrier
+                    break;
+                }
+                bool consumes = false;
+                for (const auto& d : defs) {
+                    if (mention.count(d)) {
+                        consumes = true;
+                        break;
+                    }
+                }
+                if (!consumes) {
+                    if (!parsed) {
+                        stop = j;  // opaque statement : stay conservative
+                        break;
+                    }
+                    continue;
+                }
+                // first consumer : a pure fresh temp joins the group,
+                // anything else fixes the insertion point
+                if (parsed && tdecl && v[j].condition().empty() && group.size() < 4) {
+                    group.push_back(j);
+                    defs.insert(tlhs);
+                    mention.erase(tlhs);
+                    for (const auto& m : mention) {
+                        if (!defs.count(m)) {
+                            reads.insert(m);
+                        }
+                    }
+                    continue;
+                }
+                stop = j;
+                break;
+            }
+            if (stop <= group.back() + 1) {
+                continue;  // already adjacent to its consumer
+            }
+            std::vector<Statement> rebuilt;
+            rebuilt.reserve(v.size());
+            std::set<size_t> ingroup(group.begin(), group.end());
+            for (size_t j = 0; j < v.size(); j++) {
+                if (j == stop) {
+                    for (size_t g : group) {
+                        rebuilt.push_back(v[g]);
+                    }
+                }
+                if (!ingroup.count(j)) {
+                    rebuilt.push_back(v[j]);
+                }
+            }
+            if (stop == v.size()) {
+                for (size_t g : group) {
+                    rebuilt.push_back(v[g]);
+                }
+            }
+            v.swap(rebuilt);
+            restart = true;
+        }
+    }
+    fTopLoop->fExecCode.clear();
+    fTopLoop->fExecCode.insert(fTopLoop->fExecCode.end(), v.begin(), v.end());
+}
+
 void Klass::printComputeMethodScalarBlock(int n, ostream& fout)
 {
+    if (!gGlobal->optionApplies(global::ScopedOption::kLoopSplit)) {
+        sinkExpensiveCalls();
+    }
+    // Flat variant. The block chunking exists to bound the fixed-size
+    // buffers through which VECTOR loops communicate ; the plain scalar
+    // graph is a SINGLE loop by construction, there is nobody to talk
+    // to, and the &input[k][index] rebase form costs the C compiler its
+    // aliasing analysis on the hot loop (DNN : scalar ccmp check chains
+    // re-run per block, constants rematerialized -- 10% on the program).
+    // The per-block state copies (X = XState; ... XState = X;) are a
+    // register-promotion idiom, valid at any block size -- emitted flat
+    // they run once per compute instead of once per 32 samples. Only
+    // -ls keeps the chunked skeleton : its stream buffers are the
+    // fixed-size communication case (buf[count+k] shifts, fLSIota).
+    // Empirical exception : a libm call in the loop body reverses the
+    // trade (granulator : 7.1 ns chunked+sink against 16-17 flat, sink
+    // or not). Under -ffast-math the call is pure and clang reschedules
+    // it freely in a long-trip loop, undoing the sink order and paying
+    // caller-saved spills ; the 32-bound trip keeps its scheduling
+    // tight. Flat only when the loop body is call-free.
+    bool loopHasCall = false;
+    if (fTopLoop != nullptr) {
+        for (auto& st : fTopLoop->fExecCode) {
+            if (hasLibmCall(st.code())) {
+                loopHasCall = true;
+                break;
+            }
+        }
+    }
+    // A block-bound class (dense delay window) is only correct for
+    // count <= gVecSize : it must keep the chunked skeleton whatever
+    // the other criteria say (the flat form fed kFrames=64 walks the
+    // window pointer below its cache : garbage in float, crash in
+    // double).
+    if (!gGlobal->optionApplies(global::ScopedOption::kLoopSplit) && !loopHasCall && !fBlockBound) {
+        tab(n + 1, fout);
+        fout << subst("virtual void compute (int count, $0** input, $0** output) {", xfloat());
+        printlines(n + 2, fZone1Code, fout);
+        printlines(n + 2, fZone2Code, fout);
+        printlines(n + 2, fZone2bCode, fout);
+        tab(n + 2, fout);
+        // index pinned to 0 : the zone-3 rebases fold to plain pointers
+        fout << "const int index = 0; (void)index; // flat: single-loop scalar";
+        printlines(n + 2, fZone3Code, fout);
+        printSettledLoops(n + 2, fout);
+        printlines(n + 2, fZone3Post, fout);
+        printlines(n + 2, fZone4Code, fout);
+        tab(n + 1, fout);
+        fout << "}";
+        return;
+    }
+
     tab(n + 1, fout);
     fout << subst("virtual void compute (int count, $0** input, $0** output) {", xfloat());
     printlines(n + 2, fZone1Code, fout);
@@ -1073,7 +1495,7 @@ void Klass::printComputeMethodScalarBlock(int n, ostream& fout)
     tab(n + 3, fout);
     fout << "int count = faustmini(" << gGlobal->gVecSize << ", fullcount-index);";
     printlines(n + 3, fZone3Code, fout);
-    printLoopGraphScalar(n + 3, fout);
+    printSettledLoops(n + 3, fout);
     printlines(n + 3, fZone3Post, fout);
     tab(n + 2, fout);
     fout << "}";
@@ -1593,4 +2015,127 @@ void Klass::collectLibrary(set<string>& S)
         k->collectLibrary(S);
     }
     merge(S, fLibrarySet);
+}
+
+// every reference to vname in code must be exactly vname[0] or vname[1] on a
+// word boundary ; counts them, or returns false on any other access form
+static bool scanDelayRefs(const std::string& code, const std::string& vname, int& n0, int& n1)
+{
+    size_t p = 0;
+    while ((p = code.find(vname, p)) != std::string::npos) {
+        size_t q         = p + vname.size();
+        bool   wordStart = (p == 0) || (!isalnum((unsigned char)code[p - 1]) && code[p - 1] != '_');
+        bool   longerId  = (q < code.size()) && (isalnum((unsigned char)code[q]) || code[q] == '_');
+        if (wordStart && !longerId) {
+            if (code.compare(q, 3, "[0]") == 0) {
+                n0++;
+            } else if (code.compare(q, 3, "[1]") == 0) {
+                n1++;
+            } else {
+                return false;
+            }
+        }
+        p = q;
+    }
+    return true;
+}
+
+static void replaceAll(std::string& s, const std::string& from, const std::string& to)
+{
+    size_t p = 0;
+    while ((p = s.find(from, p)) != std::string::npos) {
+        s.replace(p, from.size(), to);
+        p += to.size();
+    }
+}
+
+bool Klass::scalarizeSingleDelay(const std::string& vname)
+{
+    if (coneMentions(vname)) {
+        return false;  // the settled regime : the cone, printed apart, keeps the vector
+    }
+    // the structural pieces exactly as generateDelayLine wrote them
+    const std::string declTail = vname + "[2];";
+    const std::string loadLine = vname + "[1] = " + vname + "State;";
+    const std::string saveLine = vname + "State = " + vname + "[1];";
+    const std::string rotLine  = vname + "[1] = " + vname + "[0];";
+    const std::string writePre = vname + "[0] = ";
+
+    // ---- verification phase : nothing is touched unless EVERYTHING holds
+    auto zone2It = fZone2Code.end();
+    for (auto it = fZone2Code.begin(); it != fZone2Code.end(); ++it) {
+        if (it->size() >= declTail.size() &&
+            it->compare(it->size() - declTail.size(), declTail.size(), declTail) == 0) {
+            zone2It = it;
+            break;
+        }
+    }
+    auto zone3It = std::find(fZone3Code.begin(), fZone3Code.end(), loadLine);
+    auto z3pIt   = std::find(fZone3Post.begin(), fZone3Post.end(), saveLine);
+    if (zone2It == fZone2Code.end() || zone3It == fZone3Code.end() || z3pIt == fZone3Post.end()) {
+        return false;
+    }
+    auto rotIt = fTopLoop->fPostCode.end();
+    for (auto it = fTopLoop->fPostCode.begin(); it != fTopLoop->fPostCode.end(); ++it) {
+        int n0 = 0, n1 = 0;
+        if (!scanDelayRefs(it->code(), vname, n0, n1)) {
+            return false;
+        }
+        if (it->code() == rotLine) {
+            rotIt = it;
+        } else if (n0 || n1) {
+            return false;  // a foreign post statement touches the vector
+        }
+    }
+    if (rotIt == fTopLoop->fPostCode.end()) {
+        return false;
+    }
+    for (auto& st : fTopLoop->fPreCode) {
+        int n0 = 0, n1 = 0;
+        if (!scanDelayRefs(st.code(), vname, n0, n1) || n0 || n1) {
+            return false;  // pre-code must not touch the vector
+        }
+    }
+    // the loop order : every [1] read at or before the write, [0] only after
+    int idx = 0, writeIdx = -1, lastR1 = -1, firstR0 = -1;
+    for (auto& st : fTopLoop->fExecCode) {
+        int n0 = 0, n1 = 0;
+        if (!scanDelayRefs(st.code(), vname, n0, n1)) {
+            return false;
+        }
+        bool isWrite = st.code().compare(0, writePre.size(), writePre) == 0;
+        if (isWrite) {
+            if (writeIdx >= 0 || !st.condition().empty()) {
+                return false;  // two writes, or a conditional one
+            }
+            writeIdx = idx;
+        } else if ((n0 || n1) && !st.condition().empty()) {
+            return false;  // conditional reader : stay conservative
+        }
+        if (n1 && !isWrite) {
+            lastR1 = idx;
+        }
+        if (n0 && !isWrite && firstR0 < 0) {
+            firstR0 = idx;
+        }
+        idx++;
+    }
+    if (writeIdx < 0 || lastR1 > writeIdx || (firstR0 >= 0 && firstR0 < writeIdx)) {
+        return false;
+    }
+
+    // ---- commit : the vector degrades to a scalar, the rotation dies
+    replaceAll(*zone2It, declTail, vname + ";");
+    *zone3It = vname + " = " + vname + "State;";
+    *z3pIt   = vname + "State = " + vname + ";";
+    fTopLoop->fPostCode.erase(rotIt);
+    std::list<Statement> newExec;
+    for (auto& st : fTopLoop->fExecCode) {
+        std::string c = st.code();
+        replaceAll(c, vname + "[0]", vname);
+        replaceAll(c, vname + "[1]", vname);
+        newExec.push_back(Statement(st.condition(), c));
+    }
+    fTopLoop->fExecCode.swap(newExec);
+    return true;
 }

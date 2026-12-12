@@ -180,6 +180,12 @@ class CStringTypeManager : public StringTypeManager {
             return generateType(named_typed->fType) + NamedTyped::AttributeMap[attr] +
                    named_typed->fName;
         } else if (array_typed) {
+            // A fixed-point element type has no entry in the direct table, and
+            // collapsing it there would throw away the binary point. Render it
+            // as a pointer to the element type instead.
+            if (dynamic_cast<FixedTyped*>(array_typed->fType)) {
+                return generateType(array_typed->fType) + "*";
+            }
             return fTypeDirectTable[array_typed->getType()];
         } else if (struct_typed) {
             std::string res = "typedef struct " + struct_typed->fName + " { ";
@@ -229,6 +235,15 @@ class CStringTypeManager : public StringTypeManager {
         } else if (basic_typed) {
             return fTypeDirectTable[basic_typed->fType] + " " + name;
         } else if (named_typed) {
+            // A pointer to a named object (a generator) is that name and the pointer, in any class.
+            // Where an object is reached by reference and its pointer written as nothing
+            // (kObj_ptr empty : Java, C#), it is the name alone : their fPtrRef is the mark of an
+            // array ("[]"), not of a pointer
+            BasicTyped* named_basic = dynamic_cast<BasicTyped*>(named_typed->fType);
+            if (named_basic && named_basic->fType == Typed::kObj_ptr) {
+                const bool byReference = fTypeDirectTable[Typed::kObj_ptr].empty();
+                return named_typed->fName + (byReference ? "" : fPtrRef) + " " + name;
+            }
             return named_typed->fName + generateType(named_typed->fType) + " " + name;
         } else if (array_typed) {
             return (array_typed->fSize == 0)
@@ -435,7 +450,7 @@ class JuliaStringTypeManager : public StringTypeManager {
         fPtrRef = ptr_ref;
 
         fTypeDirectTable[Typed::kInt32]     = "Int32";
-        fTypeDirectTable[Typed::kInt32_ptr] = "Int32";
+        fTypeDirectTable[Typed::kInt32_ptr] = "Vector{Int32}";
         fTypeDirectTable[Typed::kInt32_vec] = "vector<Int32>";
 
         fTypeDirectTable[Typed::kInt64]     = "Int64";
@@ -444,12 +459,12 @@ class JuliaStringTypeManager : public StringTypeManager {
 
         fTypeDirectTable[Typed::kFloat]         = "T";
         fTypeDirectTable[Typed::kFloat_ptr]     = "T";
-        fTypeDirectTable[Typed::kFloat_ptr_ptr] = "T";
+        fTypeDirectTable[Typed::kFloat_ptr_ptr] = "Vector{Vector{T}}";
         fTypeDirectTable[Typed::kFloat_vec]     = "vector<T>";
 
         fTypeDirectTable[Typed::kDouble]         = "T";
         fTypeDirectTable[Typed::kDouble_ptr]     = "T";
-        fTypeDirectTable[Typed::kDouble_ptr_ptr] = "T";
+        fTypeDirectTable[Typed::kDouble_ptr_ptr] = "Vector{Vector{T}}";
         fTypeDirectTable[Typed::kDouble_vec]     = "vector<T>";
 
         fTypeDirectTable[Typed::kQuad]     = "quad";
@@ -467,8 +482,9 @@ class JuliaStringTypeManager : public StringTypeManager {
         fTypeDirectTable[Typed::kVoid]     = "void";
         fTypeDirectTable[Typed::kVoid_ptr] = fPtrRef + "void";
 
-        fTypeDirectTable[Typed::kSound]     = "Soundfile";
-        fTypeDirectTable[Typed::kSound_ptr] = fPtrRef + "Soundfile";
+        // Soundfile{T} is defined in architecture/julia/dsp/dsp.jl
+        fTypeDirectTable[Typed::kSound]     = "Soundfile{T}";
+        fTypeDirectTable[Typed::kSound_ptr] = "Soundfile{T}";
 
         // DSP has to be empty here
         fTypeDirectTable[Typed::kObj]     = struct_name + "{T}";
@@ -489,8 +505,18 @@ class JuliaStringTypeManager : public StringTypeManager {
             std::string ty_str = generateType(named_typed->fType);
             return named_typed->fName + ((ty_str != "") ? ("::" + ty_str) : "");
         } else if (array_typed) {
-            return (array_typed->fSize == 0) ? "::" + fPtrRef + generateType(array_typed->fType)
-                                             : "::Vector{" + generateType(array_typed->fType) + "}";
+            // Bare, like every other branch here: the "::" belongs to
+            // whoever joins a name to a type, not to the type itself. It used
+            // to be baked in, which produced "name::::Vector{T}" the first
+            // time a function took an array parameter (-fun).
+            //
+            // A zero-sized array is a pointer in the C sense, which Julia has
+            // no syntax for : vector mode binds those names to views, whose
+            // concrete type (a SubArray over whatever was sliced) is not worth
+            // spelling out. Left unannotated, Julia infers it.
+            return (array_typed->fSize == 0)
+                       ? ""
+                       : "Vector{" + generateType(array_typed->fType) + "}";
         } else {
             faustassert(false);
             return "";
@@ -509,7 +535,8 @@ class JuliaStringTypeManager : public StringTypeManager {
             std::string ty_str = named_typed->fName + generateType(named_typed->fType);
             return name + ((ty_str != "") ? ("::" + ty_str) : "");
         } else if (array_typed) {
-            return name + generateType(type);
+            std::string ty_str = generateType(type);
+            return name + ((ty_str != "") ? ("::" + ty_str) : "");
         } else {
             faustassert(false);
             return "";
@@ -701,7 +728,7 @@ class CodeboxStringTypeManager : public StringTypeManager {
     }
 };
 
-// StringTypeManager for JAX backend
+// StringTypeManager for the NNX/Linen backends
 
 class JAXStringTypeManager : public StringTypeManager {
    public:

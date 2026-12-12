@@ -157,6 +157,12 @@ class dsp_binary_combiner : public ::dsp {
             fDSP2->metadata(m);
         }
 
+        virtual void control()
+        {
+            fDSP1->control();
+            fDSP2->control();
+        }
+
 };
 
 /**
@@ -207,7 +213,11 @@ class dsp_sequencer : public dsp_binary_combiner {
             fDSP2->compute(count, fDSP1Outputs, outputs);
         }
 
-        virtual void compute(double date_usec, int count, FAUSTFLOAT** inputs, FAUSTFLOAT** outputs) { compute(count, inputs, outputs); }
+        virtual void compute(double date_usec, int count, FAUSTFLOAT** inputs, FAUSTFLOAT** outputs)
+        {
+            fDSP1->compute(date_usec, count, inputs, fDSP1Outputs);
+            fDSP2->compute(date_usec, count, fDSP1Outputs, outputs);
+        }
 
 };
 
@@ -389,7 +399,7 @@ class dsp_merger : public dsp_binary_combiner {
 
         virtual void compute(int count, FAUSTFLOAT** inputs, FAUSTFLOAT** outputs)
         {
-            fDSP1->compute(count, fDSP1Inputs, fDSP1Outputs);
+            fDSP1->compute(count, inputs, fDSP1Outputs);
 
             memset(fDSP2Inputs, 0, sizeof(FAUSTFLOAT*) * fDSP2->getNumInputs());
 
@@ -423,6 +433,13 @@ class dsp_recursiver : public dsp_binary_combiner {
         FAUSTFLOAT** fDSP2Inputs;
         FAUSTFLOAT** fDSP2Outputs;
 
+        void clearFeedback()
+        {
+            for (int chan = 0; chan < fDSP2->getNumOutputs(); chan++) {
+                fDSP2Outputs[chan][0] = FAUSTFLOAT(0);
+            }
+        }
+
     public:
 
         dsp_recursiver(::dsp* dsp1, ::dsp* dsp2,
@@ -446,6 +463,24 @@ class dsp_recursiver : public dsp_binary_combiner {
 
         virtual int getNumInputs() { return fDSP1->getNumInputs() - fDSP2->getNumOutputs(); }
         virtual int getNumOutputs() { return fDSP1->getNumOutputs(); }
+
+        virtual void init(int sample_rate)
+        {
+            dsp_binary_combiner::init(sample_rate);
+            clearFeedback();
+        }
+
+        virtual void instanceInit(int sample_rate)
+        {
+            dsp_binary_combiner::instanceInit(sample_rate);
+            clearFeedback();
+        }
+
+        virtual void instanceClear()
+        {
+            dsp_binary_combiner::instanceClear();
+            clearFeedback();
+        }
 
         virtual void buildUserInterface(UI* ui_interface)
         {
@@ -517,7 +552,7 @@ class dsp_crossfader: public dsp_binary_combiner {
     
         virtual ~dsp_crossfader()
         {
-            deleteChannels(fDSPOutputs1, fDSP1->getNumInputs());
+            deleteChannels(fDSPOutputs1, fDSP1->getNumOutputs());
             deleteChannels(fDSPOutputs2, fDSP1->getNumOutputs());
         }
     

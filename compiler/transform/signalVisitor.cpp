@@ -23,6 +23,7 @@
 
 #include <cstdlib>
 #include "Text.hh"
+#include "computeSignals.hh"
 #include "global.hh"
 #include "property.hh"
 #include "signalVisitor.hh"
@@ -46,7 +47,7 @@ void SignalVisitor::visit(Tree sig)
     Tree size, gen, wi, ws, tbl, ri, c, sel, x, y, z, u, v, var, le, label, ff, largs, type, name,
         file, sf;
 
-    if (getUserData(sig)) {
+    if (sigXtendedData(sig)) {
         for (Tree b : sig->branches()) {
             self(b);
         }
@@ -213,6 +214,26 @@ void SignalVisitor::visit(Tree sig)
 
     else if (isSigRegister(sig, &i, x)) {
         self(x);
+        return;
+    }
+
+    // the compound operations, and the nodes of the computation form that carry their decision
+    // (CfFrac, CfMix, CfPhase, CfIRM : computeSignals.hh), whose data child is no signal
+    else if (isFracNode(sig, x) || isSigCfrac(sig, x) || isSigTpt(sig, x) || isSigNeg(sig, x)) {
+        self(x);
+        return;
+    } else if (isMixNode(sig, c, x, y)) {
+        self(c), self(x), self(y);
+        return;
+    } else if (isPhaseNode(sig, x, y) || isIrmNode(sig, x, y)) {
+        self(x), self(y);
+        return;
+    } else if (isSigBpf(sig)) {
+        for (Tree t : sig->branches()) self(t);
+        return;
+    } else if (tvec terms; isSigSum(sig, terms) || isSigProd(sig, terms) || isSigFIR(sig, terms) ||
+                           isSigIIR(sig, terms)) {
+        for (Tree t : terms) self(t);
         return;
     }
 

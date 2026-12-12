@@ -26,8 +26,12 @@
 #include <map>
 #include <set>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
+#include "definitionIndex.hh"
+#include "sumLayout.hh"
 #include "Text.hh"
 #include "code_container.hh"
 #include "dcond.hh"
@@ -36,8 +40,11 @@
 #include "instructions.hh"
 #include "occurrences.hh"
 #include "property.hh"
+#include "selectGuards.hh"
 
 #define _DNF_ 1
+
+class xtendedCodegen;
 
 class InstructionsCompiler : public virtual Garbageable {
    protected:
@@ -49,11 +56,38 @@ class InstructionsCompiler : public virtual Garbageable {
     property<std::pair<std::string, std::string>> fInstanceInitProperty;
     property<std::string>                         fTableProperty;
 
-    std::map<Tree, Tree>
+    // generator content -> the container of its class, where its tables are declared
+    std::map<Tree, CodeContainer*, treeorder> fGeneratorContainers;
+
+    std::map<Tree, Tree, treeorder>
         fConditionProperty;  // used with the new X,Y:enable --> sigControl(X*Y,Y>0) primitive
 
     Tree       fSharingKey;
     OccMarkup* fOccMarkup;
+
+    // the temporaries read in one branch of a select2 with a slow selector (selectGuards.hh)
+    std::unordered_map<Tree, SelectGuard> fSelectGuards;
+
+    // Decoupled line writes (see generateDelayAccess) : projections of the
+    // recursive groups being generated whose store is not emitted yet, and
+    // the delayed expressions whose computation waits for those stores
+    std::set<Tree>    fUnstoredRecMembers;
+    std::vector<Tree> fPendingDelayWrites;
+
+    // The settled regime (-st, LE-REGIME-FIGE) : the cone of the smoothers, the computations at the
+    // sample rate that depend only on slow values and on smoothers of a slow target and pole, is
+    // compiled in a block of its own, run once before the loop ; the loop runs it again at every
+    // sample only while a smoother moves (finishSettledRegime)
+    bool                           fSettled     = false;    ///< the regime applies to this compilation
+    bool                           fInCone      = false;    ///< a node of the cone is being compiled
+    BlockInst*                     fConeBlock   = nullptr;  ///< the cone, run once before the loop
+    BlockInst*                     fConeUpdates = nullptr;  ///< the smoothers written by their error, updated in place
+    ValueInst*                     fConeMoving  = nullptr;  ///< 1 while a smoother of the cone moves
+    std::unordered_map<Tree, bool> fConeMemo;
+    bool                           inCone(Tree sig);
+    StatementInst*                 pushConeMethod(StatementInst* inst);
+    void                           addConeTest(ValueInst* now, ValueInst* before, Typed::VarType type);
+    void                           finishSettledRegime();
 
     // Ensure IOTA base fixed delays are computed once
     std::map<int, std::string> fIOTATable;
@@ -128,17 +162,19 @@ class InstructionsCompiler : public virtual Garbageable {
     {
         return fContainer->pushDestroyMethod(inst);
     }
+    // The static part belongs to the program : a generator's compiler writes it in the top
+    // container, whose classInit fills every constant table (LES-TABLES-DU-PROGRAMME)
     StatementInst* pushStaticInitMethod(StatementInst* inst)
     {
-        return fContainer->pushStaticInitMethod(inst);
+        return fContainer->getTopParentContainer()->pushStaticInitMethod(inst);
     }
     StatementInst* pushPostStaticInitMethod(StatementInst* inst)
     {
-        return fContainer->pushPostStaticInitMethod(inst);
+        return fContainer->getTopParentContainer()->pushPostStaticInitMethod(inst);
     }
     StatementInst* pushStaticDestroyMethod(StatementInst* inst)
     {
-        return fContainer->pushStaticDestroyMethod(inst);
+        return fContainer->getTopParentContainer()->pushStaticDestroyMethod(inst);
     }
     StatementInst* pushComputeBlockMethod(StatementInst* inst)
     {
@@ -173,7 +209,7 @@ class InstructionsCompiler : public virtual Garbageable {
     }
     StatementInst* pushComputeDSPMethod(StatementInst* inst)
     {
-        return fContainer->pushComputeDSPMethod(inst);
+        return fInCone ? pushConeMethod(inst) : fContainer->pushComputeDSPMethod(inst);
     }
     StatementInst* pushPostComputeDSPMethod(StatementInst* inst)
     {
@@ -200,6 +236,7 @@ class InstructionsCompiler : public virtual Garbageable {
     ValueInst* and2code(Tree oc);
 
     ValueInst* getConditionCode(Tree sig);
+    ValueInst* guardedValue(Tree sig, BasicTyped* ctype, ValueInst* exp);
 
     // Casting for inputs/ousputs
     virtual ValueInst* genCastedInput(ValueInst* value);
@@ -227,8 +264,36 @@ class InstructionsCompiler : public virtual Garbageable {
 
     virtual ValueInst* generateXtended(Tree sig);
     virtual ValueInst* generateDelayAccess(Tree sig, Tree arg, Tree size);
+    virtual ValueInst* generateTapAccess(Tree exp, int delay);  ///< exp@delay, a tap of a FIR
+    virtual ValueInst* lineRead(const std::string& vname, int mxd, int delay);  ///< a past sample of a line
+    virtual ValueInst* writeIIRLine(Tree sig, ValueInst* exp, BasicTyped* ctype, const std::string& vname, int mxd);
+    std::string        delayLineName(Tree exp, int mxd, const char* prefix, ValueInst*& immediate);
+    void               flushPendingDelayWrites();
+    ValueInst*         generateIRM(Tree sig, Tree x, Tree p, IrmForm form);
+    ValueInst*         generateIRMError(Tree sig, Tree x, Tree p);
+    ValueInst*         generateMemoCall(Tree sig, xtendedCodegen* p, Values& args, std::vector<::Type>& types);
+
+    ValueInst*         generateBpf(Tree sig);
+    ValueInst*         generateBpfTable(Tree sig, Tree x, const struct BpfTable& tb);
+    bool               reachesUnstoredRecMember(Tree t);
+    std::vector<int> instantaneousMemberOrder(Tree sig, Tree le, const std::vector<bool>& used);
     virtual ValueInst* generatePrefix(Tree sig, Tree x, Tree e);
     virtual ValueInst* generateBinOp(Tree sig, int opcode, Tree arg1, Tree arg2);
+    DefinitionIndex    fDefinitions;  // the subterms of compound definitions the program holds
+    virtual ValueInst* generateNeg(Tree sig, Tree x);
+    virtual ValueInst* compoundOperand(Tree x);
+    ValueInst*         compoundSlowStore(int variability, ValueInst* exp, bool isInt = false);
+    ValueInst*         generateSum(Tree sig, const tvec& subs);
+    ValueInst*         generateProd(Tree sig, const tvec& factors);
+    ValueInst*         generateFIR(Tree sig, const tvec& fir);
+    ValueInst*         generateIIR(Tree sig, const tvec& iir);
+    bool               fusableFirInput(Tree fir);
+    std::set<Tree>     fStoredFirs;  ///< the FIR filters compiled into a variable or a line
+    ValueInst*         operandAtRate(Tree x);
+    virtual ValueInst* generateRemainder(Tree sig, Tree x, xtended* round);
+    virtual ValueInst* generateTpt(Tree sig, Tree x);
+    virtual ValueInst* generatePhase(Tree sig, Tree x, Tree p, bool byInverse);
+    virtual ValueInst* generateMix(Tree sig, Tree c, Tree a, Tree b, MixForm form);
 
     virtual ValueInst* generateFFun(Tree sig, Tree ff, Tree largs);
     virtual ValueInst* generateWaveform(Tree sig);

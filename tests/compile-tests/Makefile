@@ -22,7 +22,7 @@ FAUSTLIBS2 ?= ../../libraries/old
 FAUSTINC  ?= ../../architecture/faust
 
 # Lists of DSPs used by the JSON targets (examples + codegen-tests, minus exclusions)
-DSP_EXAMPLES := $(shell find $(SAMPLESROOT)/examples -name "*.dsp" | grep -v "TODO\|old\|faust-stk\|SAM\|autodiff")
+DSP_EXAMPLES := $(shell find $(SAMPLESROOT)/examples -name "*.dsp" | grep -v "TODO\|old\|faust-stk\|SAM")
 DSP_REGRESSION := $(shell find $(REGRESSION)/codegen-tests -name "*.dsp" | grep -v BUG)
 
 # Capture current Faust version to segregate outputs
@@ -49,13 +49,13 @@ BENCH_CSV ?=
 define BENCH_SETUP
 @set -e; \
 bench_value() { \
-  : Run faustbench and echo the parsed MBytes/sec value.; \
+  : Run faustbench and echo the parsed Mframes/sec value.; \
   file="$$1"; \
   tmp=$$(mktemp); \
   if $(FAUSTBENCH) $(BENCH_OPTIONS) -I $(FAUSTLIBS1) -I $(FAUSTLIBS2) "$$file" > "$$tmp" 2>&1; then \
-    line="$$(grep -m1 'MBytes/sec' "$$tmp" || true)"; \
+    line="$$(grep -m1 'Mframes/sec' "$$tmp" || true)"; \
     if [ -n "$$line" ]; then \
-      val="$$(printf '%s\n' "$$line" | sed -nE 's/.*: ([0-9.]+) MBytes\/sec.*/\1/p')"; \
+      val="$$(printf '%s\n' "$$line" | sed -nE 's/.*: ([0-9.]+) Mframes\/sec.*/\1/p')"; \
       rm -f "$$tmp"; \
       if [ -n "$$val" ]; then \
         printf '%s' "$$val"; \
@@ -91,8 +91,9 @@ all:
 	$(MAKE) -f Make.lang outdir=julia lang=julia ext=julia FAUSTOPTIONS=""
 	$(MAKE) -f Make.lang outdir=jsfx lang=jsfx ext=jsfx FAUSTOPTIONS=""
 	$(MAKE) -f Make.lang outdir=interp lang=interp ext=fbc FAUSTOPTIONS=""
-	$(MAKE) -f Make.lang outdir=jax lang=jax ext=jax FAUSTOPTIONS=""
+	$(MAKE) -f Make.lang outdir=linen lang=linen ext=linen FAUSTOPTIONS=""
 	$(MAKE) -f Make.lang outdir=llvm lang=llvm ext=bc  FAUSTOPTIONS=""
+	$(MAKE) -f Make.lang outdir=nnx lang=nnx ext=nnx FAUSTOPTIONS=""
 	$(MAKE) -f Make.lang outdir=rust lang=rust ext=rs FAUSTOPTIONS=""
 	$(MAKE) -f Make.lang outdir=wasm lang=wasm ext=wasm FAUSTOPTIONS=""
 	$(MAKE) -f Make.lang outdir=wast lang=wast ext=wast FAUSTOPTIONS=""
@@ -112,6 +113,39 @@ json-compare:
 	$(call GENJSON,$$newdir); \
 	diff -ru $$olddir $$newdir
 	
+# The regression scripts of the README : check-scripts runs those that need only faust and
+# a C/C++ compiler ; check-scripts-all runs every one (they also need Java, Julia, Cargo,
+# Node or the Xilinx ap_fixed.h header : SCRIPT_ARGS passes their paths). One verdict per
+# script ; the target fails when one script fails.
+SCRIPTS_CORE := dead-recursion-members defined-integer-operations directed-rounding display-contexts display-tail-sharing division-by-zero \
+                empty-letrec exe-path family-term-loop family-writable filter-gain gathered-sums late-taps llvm-foreign-functions \
+                hoist-negation infinite-coefficients inline-math-pairs integer-pow mapp-remainders multiplicative-algebra power-nature \
+                minmax-ieee minmax-zeros phase-decisions primitive-labels real-power-ocpp scoped-options smoother-error-form svg-inner-process \
+                soundfile-sample-range svg-root-name tables-read-by-generators \
+                trig-special-angles
+SCRIPTS_ALL  := $(SCRIPTS_CORE) fixed-point-tables integer-pow-backends java-math \
+                julia-float-to-int math-domain nonfinite-constants signal-renderer-pow
+SCRIPT_ARGS  ?=
+SCRIPT_LIB   ?= $(abspath ../../libraries)
+runscripts = test -f $(SCRIPT_LIB)/stdfaust.lib || { echo "NOT A VERDICT : $(SCRIPT_LIB) has no stdfaust.lib"; exit 2; }; \
+	export FAUST_LIB_PATH=$(SCRIPT_LIB); log=$$(mktemp -d); bad=0; n=0; \
+	$(abspath $(FAUST)) --version | grep "Source commit"; \
+	echo "libraries : $(SCRIPT_LIB) $$(git -C $(SCRIPT_LIB) rev-parse --short HEAD 2>/dev/null)"; \
+	for s in $(1); do \
+	  n=$$((n+1)); \
+	  if python3 $$s.py --faust $(abspath $(FAUST)) $(SCRIPT_ARGS) > $$log/$$s.txt 2>&1; then echo "ok    $$s"; \
+	  else echo "FAIL  $$s"; tail -3 $$log/$$s.txt | sed 's/^/      /'; bad=$$((bad+1)); fi; \
+	done; \
+	rm -rf $$log; \
+	echo "$$n scripts, $$bad failed"; \
+	test $$n -gt 0 && test $$bad -eq 0
+
+check-scripts:
+	@$(call runscripts,$(SCRIPTS_CORE))
+
+check-scripts-all:
+	@$(call runscripts,$(SCRIPTS_ALL))
+
 check: 
 	export FAUST_DEBUG=FIR_VAR_CHECKER; \
 	$(MAKE) -f Make.lang outdir=cpp lang=cpp ext=cpp FAUSTOPTIONS=" -a ./min.cpp"

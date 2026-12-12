@@ -25,11 +25,19 @@
 #include "code_container.hh"
 #include "floats.hh"
 #include "sigtyperules.hh"
-#include "xtended.hh"
+#include "xtendedCodegen.hh"
+#include "global.hh"
+#include "sumLayout.hh"
 
-class AbsPrim : public xtended {
+// abs of an int as the generated code computes it : abs(INT_MIN) is INT_MIN (faust_wrap_abs)
+static inline int wrapAbs(int i)
+{
+    return (i < 0) ? int(0u - (unsigned int)i) : i;
+}
+
+class AbsPrim : public xtendedCodegen {
    public:
-    AbsPrim() : xtended("abs") {}
+    AbsPrim() : xtendedCodegen("abs") {}
 
     virtual unsigned int arity() override { return 1; }
 
@@ -40,19 +48,6 @@ class AbsPrim : public xtended {
         return (type == kInt) ? "abs" : subst("fabs$0", isuffix());
     }
 
-    virtual ::Type inferSigType(ConstTypes args) override
-    {
-        faustassert(args.size() == arity());
-        Type     t = args[0];
-        interval i = t->getInterval();
-        return castInterval(t, gAlgebra.Abs(i));
-    }
-
-    virtual int inferSigOrder(const std::vector<int>& args) override
-    {
-        faustassert(args.size() == arity());
-        return args[0];
-    }
 
     virtual Tree computeSigOutput(const std::vector<Tree>& args) override
     {
@@ -61,7 +56,7 @@ class AbsPrim : public xtended {
         faustassert(args.size() == arity());
 
         // abs(abs(sig)) ==> abs(sig)
-        xtended* xt = (xtended*)getUserData(args[0]);
+        xtended* xt = (xtended*)sigXtendedData(args[0]);
         if (xt == gGlobal->gAbsPrim) {
             return args[0];
 
@@ -69,7 +64,7 @@ class AbsPrim : public xtended {
             return tree(fabs(f));
 
         } else if (isInt(args[0]->node(), &i)) {
-            return tree(abs(i));
+            return tree(wrapAbs(i));
 
         } else {
             return tree(symbol(), args[0]);
@@ -105,7 +100,11 @@ class AbsPrim : public xtended {
             }
         */
 
-        std::string fun_name = (result->nature() == kInt) ? "abs" : subst("fabs$0", isuffix());
+        // abs(INT_MIN) is undefined in C and C++ : the defined form of the container, where
+        // the argument may be INT_MIN
+        const bool  wrap = (gGlobal->gOutputLang == "cpp" || gGlobal->gOutputLang == "c") && absWraps(types[0]);
+        std::string fun_name =
+            (result->nature() == kInt) ? (wrap ? "faust_wrap_abs" : "abs") : subst("fabs$0", isuffix());
         return generateFun(container, fun_name, args, result, types);
     }
 
@@ -115,11 +114,10 @@ class AbsPrim : public xtended {
         faustassert(args.size() == arity());
         faustassert(types.size() == arity());
 
-        Type t = inferSigType(types);
-        if (t->nature() == kReal) {
+        if (types[0]->nature() == kReal) {  // abs keeps its argument's nature
             return subst("fabs$1($0)", args[0], isuffix());
         } else {
-            return subst("abs($0)", args[0]);
+            return subst(absWraps(types[0]) ? "faust_wrap_abs($0)" : "abs($0)", args[0]);
         }
     }
 
@@ -129,15 +127,7 @@ class AbsPrim : public xtended {
         faustassert(args.size() == arity());
         faustassert(types.size() == arity());
 
-        ::Type t = inferSigType(types);
         return subst("\\left\\lvert{$0}\\right\\rvert", args[0]);
-    }
-
-    Tree diff(const std::vector<Tree>& args) override
-    {
-        // |x|' = x / |x|, x != 0
-        return sigSelect2(sigEQ(args[0], sigReal(0.0)), sigReal(0.0),
-                          sigDiv(args[0], sigAbs(args[0])));
     }
 
     double compute(const std::vector<Node>& args) override
@@ -147,7 +137,7 @@ class AbsPrim : public xtended {
         if (isDouble(args[0], &f)) {
             return fabs(f);
         } else if (isInt(args[0], &i)) {
-            return abs(i);
+            return wrapAbs(i);
         } else {
             faustassert(false);
             return 0;

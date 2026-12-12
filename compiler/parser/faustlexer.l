@@ -5,7 +5,7 @@
 %{
 #include "tree.hh"
 #include "faustparser.hpp"
-#if defined(WIN32)
+#if defined(_WIN32)
 #if !defined(__MINGW32__) && !defined(__MSYS__)
 // We don't want to include compatibility.hh here, since it pulls in whole lot
 // of unneeded stuff which breaks other things, so here's some stuff to make
@@ -23,6 +23,19 @@
 #endif
 
 #define register        // suppress the deprecated 'register' warning
+
+#include <cstring>
+
+void FAUSTerror(char* msg);
+
+// A string is copied as is into the generated code, in string literals and in
+// comments: a backslash or a "*/" would change the meaning of that code
+static void checkString(const char* str)
+{
+    if (strchr(str, '\\') || strstr(str, "*/")) {
+        FAUSTerror((char*)"a string can't contain a backslash or '*/'");
+    }
+}
 
 %}
 
@@ -232,7 +245,7 @@ NSID     {ID}("::"{ID})*
 "::"{NSID}       return IDENT;
 {NSID}           return IDENT;
 
-"\""[^\"]*"\""   return STRING;
+"\""[^\"]*"\""   { checkString(yytext); return STRING; }
 
 "<"{LETTER}*"."{LETTER}">"    return FSTRING;
 "<"{LETTER}*">"               return FSTRING;

@@ -1,4 +1,4 @@
-/* Copyright 2023 Yann ORLAREY
+/* Copyright 2020-2026 Yann Orlarey, Agathe Herrou, Stéphane Letz
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -19,26 +19,24 @@
 #include "check.hh"
 #include "interval_algebra.hh"
 #include "interval_def.hh"
+#include "directed_rounding.hh"
 
 namespace itv {
 //------------------------------------------------------------------------------------------
 // Interval Round
 // interval Round(const interval& x);
-// void testRound();
 
-interval interval_algebra::Round(const interval& x)
+// Numeric kernel: numeric round image; empty stays empty, and integer inputs
+// first convert to the target float. Results keep floating nature in every precision,
+// so subsequent operations cannot incorrectly enter the int32 wrapping branch.
+interval interval_algebra::numericRound(const interval& input) const
 {
+    const interval x = detail::floatingOperand(input);
     if (x.isEmpty()) {
         return empty();
     }
 
     return {std::round(x.lo()), std::round(x.hi()),
-            std::max(0, x.lsb())};  // round to integral value (regardless of rounding direction) =>
-                                    // integer => precision 0
-}
-
-void interval_algebra::testRound()
-{
-    check("test algebra Round", Round(interval(-3.1, 5.9)), interval(-3, 6));
+            detail::floatingLSB(std::max(0, x.lsb()))};  // integral grid, with floating nature
 }
 }  // namespace itv

@@ -30,6 +30,7 @@
 #endif
 #include <string.h>
 #include <cmath>
+#include <algorithm>
 #include <assert.h>
 #include <stdio.h>
 
@@ -130,6 +131,7 @@ class dsp_sample_adapter : public decorator_dsp {
     
         REAL_INT** fAdaptedInputs;
         REAL_INT** fAdaptedOutputs;
+        bool fDelete;
     
         void adaptInputBuffers(int count, FAUSTFLOAT** inputs)
         {
@@ -151,7 +153,7 @@ class dsp_sample_adapter : public decorator_dsp {
     
     public:
     
-        dsp_sample_adapter(::dsp* dsp):decorator_dsp(dsp)
+        dsp_sample_adapter(::dsp* dsp, bool to_delete = true):decorator_dsp(dsp), fDelete(to_delete)
         {
             fAdaptedInputs = new REAL_INT*[dsp->getNumInputs()];
             for (int i = 0; i < dsp->getNumInputs(); i++) {
@@ -175,6 +177,9 @@ class dsp_sample_adapter : public decorator_dsp {
                 delete [] fAdaptedOutputs[i];
             }
             delete [] fAdaptedOutputs;
+            
+            // Decorator should not delete the decorated fDSP
+            if (!fDelete) fDSP = nullptr;
         }
     
         virtual dsp_sample_adapter* clone() { return new dsp_sample_adapter(fDSP->clone()); }
@@ -498,9 +503,25 @@ class sr_sampler : public decorator_dsp {
         std::vector<FILTER> fOutputLowPass;
     
         inline int getFactor() { return this->fOutputLowPass[0].getFactor(); }
+
+        void clearFilters()
+        {
+            for (auto& filter : fInputLowPass) {
+                filter = FILTER();
+            }
+            for (auto& filter : fOutputLowPass) {
+                filter = FILTER();
+            }
+        }
     
     public:
     
+        virtual void instanceClear()
+        {
+            fDSP->instanceClear();
+            clearFilters();
+        }
+
         sr_sampler(::dsp* dsp):decorator_dsp(dsp)
         {
             for (int chan = 0; chan < fDSP->getNumInputs(); chan++) {
@@ -524,11 +545,13 @@ class dsp_down_sampler : public sr_sampler<FILTER> {
         virtual void init(int sample_rate)
         {
             this->fDSP->init(sample_rate / this->getFactor());
+            this->clearFilters();
         }
     
         virtual void instanceInit(int sample_rate)
         {
             this->fDSP->instanceInit(sample_rate / this->getFactor());
+            this->clearFilters();
         }
     
         virtual void instanceConstants(int sample_rate)
@@ -544,14 +567,15 @@ class dsp_down_sampler : public sr_sampler<FILTER> {
             
             // Adapt inputs
             FAUSTFLOAT** fInputs = (FAUSTFLOAT**)alloca(this->fDSP->getNumInputs() * sizeof(FAUSTFLOAT*));
+            FAUSTFLOAT* filtered = (FAUSTFLOAT*)alloca(sizeof(FAUSTFLOAT) * count);
             for (int chan = 0; chan < this->fDSP->getNumInputs(); chan++) {
-                // Lowpass filtering in place on 'inputs'
-                this->fInputLowPass[chan].compute(count, inputs[chan], inputs[chan]);
+                // The caller may share its input buffers with another DSP.
+                this->fInputLowPass[chan].compute(count, inputs[chan], filtered);
                 // Allocate fInputs with 'real_count' frames
                 fInputs[chan] = (FAUSTFLOAT*)alloca(sizeof(FAUSTFLOAT) * real_count);
                 // Decimate
                 for (int frame = 0; frame < real_count; frame++) {
-                    fInputs[chan][frame] = inputs[chan][frame * this->getFactor()];
+                    fInputs[chan][frame] = filtered[frame * this->getFactor()];
                 }
             }
             
@@ -594,11 +618,13 @@ class dsp_up_sampler : public sr_sampler<FILTER> {
         virtual void init(int sample_rate)
         {
             this->fDSP->init(sample_rate * this->getFactor());
+            this->clearFilters();
         }
     
         virtual void instanceInit(int sample_rate)
         {
             this->fDSP->instanceInit(sample_rate * this->getFactor());
+            this->clearFilters();
         }
     
         virtual void instanceConstants(int sample_rate)

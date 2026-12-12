@@ -197,6 +197,16 @@ public class dsp
         return val1 % val2;
     }
 
+    public static double Round(double d)
+    {
+        return Math.Round(d, MidpointRounding.AwayFromZero);
+    }
+
+    public static float RoundF(float d)
+    {
+        return (float)Math.Round(d, MidpointRounding.AwayFromZero);
+    }
+
     public static bool IsInfinity(double d)
     {
         return double.IsNegativeInfinity(d) || double.IsPositiveInfinity(d);
@@ -205,6 +215,16 @@ public class dsp
     public static bool IsInfinityF(float d)
     {
         return float.IsNegativeInfinity(d) || float.IsPositiveInfinity(d);
+    }
+
+    public static bool IsNaN(double d)
+    {
+        return double.IsNaN(d);
+    }
+
+    public static bool IsNaNF(float d)
+    {
+        return float.IsNaN(d);
     }
 }
 

@@ -29,7 +29,7 @@
 #include "vec_code_container.hh"
 #include "wss_code_container.hh"
 
-#ifdef WIN32
+#ifdef _WIN32
 #pragma warning(disable : 4250)
 #endif
 
@@ -45,6 +45,9 @@ class CCodeContainer : public virtual CodeContainer {
     virtual void produceClass();
     void         produceMetadata(int tabs);
     void         produceInit(int tabs);
+    // Definitions of the helpers the generated code calls: faust_wrap_add/sub/mul
+    // (Int32 arithmetic), faust_float_bits/faust_double_bits (-ftz 2)
+    void printArithmeticHelpers(int n);
 
     virtual void produceInternal();
 

@@ -75,7 +75,7 @@ extern const char* FAUSTfilename;
 
 static bool standardArgList(Tree args)
 {
-	map<Tree, int> L;
+	map<Tree, int, treeorder> L;
 	while (isList(args)) {
 		if (!isBoxIdent(hd(args))) return false;
 		if (++L[hd(args)] > 1) return false;
@@ -309,6 +309,23 @@ Tree SourceReader::parseString(const char* fname)
     return parseLocal(fname);
 }
 
+Tree SourceReader::parseDefinitionsString(const std::string& code, const char* name)
+{
+    FAUSTerr      = 0;
+    FAUSTlineno   = 1;
+    FAUSTfilename = name;
+    gGlobal->gFunMDSet.clear();
+    FAUST_scan_string(code.c_str());
+    int r = FAUSTparse();
+    FAUSTlex_destroy();
+    if (r || FAUSTerr > 0) {
+        stringstream error;
+        error << "ERROR : cannot parse " << name << " '" << code << "'" << endl;
+        throw faustexception(error.str());
+    }
+    return gGlobal->gResult;
+}
+
 Tree SourceReader::parseLocal(const char* fname)
 {
     int r = FAUSTparse();
@@ -434,8 +451,8 @@ Tree SourceReader::expandRec(Tree ldef, set<string>& visited, Tree lresult)
 
 Tree formatDefinitions(Tree rldef)
 {
-    map<Tree, list<Tree>> dic;
-    map<Tree, list<Tree> >::iterator p;
+    map<Tree, list<Tree>, treeorder> dic;
+    map<Tree, list<Tree>, treeorder>::iterator p;
     Tree ldef2 = gGlobal->nil;
     Tree file;
 

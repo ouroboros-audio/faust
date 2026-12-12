@@ -26,7 +26,6 @@ reffiles := $(patsubst dsp/%.dsp, $(refdir)/%.ir, $(dspfiles))
 
 boxfiles := $(patsubst dsp/%.dsp, $(refdir)/%.box, $(dspfiles))
 sigfiles := $(patsubst dsp/%.dsp, $(refdir)/%.sig, $(dspfiles))
-typefiles := $(patsubst dsp/%.dsp, $(refdir)/%.type, $(dspfiles))
 firfiles := $(patsubst dsp/%.dsp, $(refdir)/%.fir, $(dspfiles))
 cppfiles := $(patsubst dsp/%.dsp, $(refdir)/%.cpp1, $(dspfiles))
 
@@ -45,8 +44,6 @@ reference: filesCompare $(refdir)/vec $(reffiles)
 reference-box: $(boxfiles) 
 
 reference-signal: $(sigfiles) 
-
-reference-type: $(typefiles)
 
 reference-fir: $(firfiles)
 
@@ -77,21 +74,20 @@ filesCompare: $(SRCDIR)/filesCompare.cpp
 $(refdir)/%.box: dsp/%.dsp
 	$(FAUST) $(FAUSTOPTIONS) -e $< -o $@ ; echo $<
 	
-# rules for reference-signal
+# rules for reference-signal, reference-fir and reference-cpp : the commands of
+# dsp/sig-script, dsp/fir-script and dsp/cpp-script (make test-signal, test-fir,
+# test-cpp), run from dsp/ with the libraries of this tree
+# the normal form as equations, with their types
 $(refdir)/%.sig: dsp/%.dsp
-	$(FAUST) $(FAUSTOPTIONS) -norm1 $<  > $@ ; echo $<
-
-# rules for reference-type
-$(refdir)/%.type: dsp/%.dsp
-	$(FAUST) $(FAUSTOPTIONS) -norm2 $<  > $@ ; echo $<
+	cd dsp && $(abspath $(FAUST)) -I $(abspath ../../libraries) -norm $(notdir $<) > ../$@ ; echo $<
 
 # rules for reference-fir
 $(refdir)/%.fir: dsp/%.dsp
-	$(FAUST) -lang fir $(FAUSTOPTIONS) $<  > $@ ; echo $<
+	cd dsp && $(abspath $(FAUST)) -I $(abspath ../../libraries) -lang fir $(notdir $<) -o ../$@ ; echo $<
 
 # rules for reference-cpp
 $(refdir)/%.cpp1: dsp/%.dsp
-	$(FAUST) -lang ocpp $(FAUSTOPTIONS) $<  > $@ ; echo $<
+	cd dsp && $(abspath $(FAUST)) -I $(abspath ../../libraries) -lang ocpp $(notdir $<) > ../$@ ; echo $<
 
 # rules for reference
 $(refdir)/%.ir: dsp/% $(refdir)/vec/%.ir dsp/%.dsp dsp/%.cpp 
@@ -117,6 +113,7 @@ dsp/%.cpp : dsp/%.dsp
 
 # Specific rule to test 'enable/control' primitives that currently only work in scalar mode
 dsp/vec/osc_enable.cpp : dsp/osc_enable.dsp
+	@[ -d $(@D) ] || mkdir -p $(@D)
 	$(FAUST) -lang cpp -double -i -a $(arch) $<  -o $@
 
 dsp/vec/%.cpp : dsp/%.dsp

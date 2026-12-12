@@ -3,16 +3,16 @@
  Copyright (C) 2012-2024 GRAME, Centre National de Creation Musicale
  ---------------------------------------------------------------------
  This Architecture section is free software; you can redistribute it
- and/or modify it under the terms of the GNU General Public License
- as published by the Free Software Foundation; either version 3 of
+ and/or modify it under the terms of the GNU Lesser General Public License
+ as published by the Free Software Foundation; either version 2.1 of
  the License, or (at your option) any later version.
  
  This program is distributed in the hope that it will be useful,
  but WITHOUT ANY WARRANTY; without even the implied warranty of
  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- GNU General Public License for more details.
+ GNU Lesser General Public License for more details.
  
- You should have received a copy of the GNU General Public License
+ You should have received a copy of the GNU Lesser General Public License
  along with this program; If not, see <http://www.gnu.org/licenses/>.
  
  EXCEPTION : As a special exception, you may create a larger work
@@ -38,6 +38,8 @@
 #include <vector>
 #include <mutex>
 #include <map>
+#include <algorithm>
+#include <cmath>
 
 #include <faust/gui/JSONUI.h>
 #include <faust/gui/MidiUI.h>
@@ -84,7 +86,19 @@ class faustgen : public MspCpp5<faustgen> {
         t_object* fEditor;              // Text editor object
         bool fRNBOAttr;                 // RNBO attribute
         bool fMute;                     // DSP mute state
+        void* fReportClock;             // Clock that sends the controls that changed
+        long fReportPeriod;             // 'report' period in ms, 0 when off (outputs at every block)
+        std::map<std::string, FAUSTFLOAT> fReported;  // Last value sent for each control path
+        std::string fWasmFolder;        // Where 'wasm' writes the DSP compiled for the phones, or empty
+        int fVoices = 0;                // Voices of fDSP, 0 for a mono DSP
         static t_jrgba gDefaultColor;   // Color of the object to be used when restoring default color
+
+        // Mutex between this object's audio thread and the threads that change its DSP. It belongs
+        // to the object, not to the factory: the objects sharing a factory compute at the same time
+        // in poly~ @parallel 1, each on its own thread. A recompilation locks them all (free_dsp_factory).
+        std::recursive_mutex fAudioMutex;
+        void lock_audio() { fAudioMutex.lock(); }
+        void unlock_audio() { fAudioMutex.unlock(); }
         
         // Display the full DSP source text in a Max window
         void display_dsp_source();
@@ -92,7 +106,7 @@ class faustgen : public MspCpp5<faustgen> {
         // Display the module parameters alongside their default values
         void display_dsp_params();
         
-        // Compile the DSP with -svg and show the rendered control layout
+        // Draw the block diagram of the DSP (on demand) and open it
         void display_svg();
         
         // Show the bundled PDF documentation inside Max
@@ -128,6 +142,18 @@ class faustgen : public MspCpp5<faustgen> {
         // Parse JSON text into a Max dictionary
         t_dictionary* json_reader(const char* jsontext);
     
+        // Send 'json <text>' on the control outlet
+        void send_json();
+    
+        // Start or stop the report clock, following fReportPeriod
+        void schedule_report();
+    
+        // Write the DSP compiled to wasm in fWasmFolder, if set
+        void export_wasm();
+    
+        // Tell the patch about a new DSP: its wasm for the phones, then its JSON
+        void announce_dsp();
+    
     public:
         
         // Default constructor used when the class is instantiated internally
@@ -155,6 +181,9 @@ class faustgen : public MspCpp5<faustgen> {
         // Update Faust compiler options from Max messages
         void compileoptions(long inlet, t_symbol* s, long argc, t_atom* argv);
         
+        // Remove the machine code kept in the disk cache by every faustgen~
+        void clearcache(long inlet, t_symbol* s, long argc, t_atom* argv);
+
         // Read Faust source from disk
         void read(long inlet, t_symbol* s);
         
@@ -175,6 +204,18 @@ class faustgen : public MspCpp5<faustgen> {
         
         // Configure or query OSC support
         void osc(long inlet, t_symbol* s, long argc, t_atom* argv);
+    
+        // Send the DSP's JSON on the control outlet, as 'json <text>'
+        void json(long inlet, t_symbol* s, long argc, t_atom* argv);
+    
+        // 'report <ms>': send the controls that changed, at most every ms (0 = off)
+        void report(long inlet, t_symbol* s, long argc, t_atom* argv);
+    
+        // 'wasm <folder>': write each DSP compiled to wasm in folder ('wasm' alone: stop)
+        void wasm(long inlet, t_symbol* s, long argc, t_atom* argv);
+    
+        // Called by the report clock: send the controls whose value changed
+        void report_changes();
     
         // Print input parameter names/types
         void dump_inputs();

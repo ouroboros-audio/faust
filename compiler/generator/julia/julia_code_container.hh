@@ -27,7 +27,7 @@
 #include "julia_instructions.hh"
 #include "vec_code_container.hh"
 
-#ifdef WIN32
+#ifdef _WIN32
 #pragma warning(disable : 4250)
 #endif
 
@@ -39,6 +39,10 @@ class JuliaCodeContainer : public virtual CodeContainer {
     virtual void produceClass();
 
     void produceMetadata(int tabs);
+
+    // The 'compute!' declaration and its closing, shared by all containers
+    void generateComputeHeader(int tab);
+    void generateComputeFooter(int tab);
 
     // Not used
     virtual void produceInternal() {}

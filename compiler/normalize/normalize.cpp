@@ -24,12 +24,12 @@
 #include <map>
 
 #include "aterm.hh"
+#include "sigs-state.hh"
 #include "exception.hh"
 #include "mterm.hh"
 #include "normalize.hh"
 #include "ppsig.hh"
 #include "signals.hh"
-#include "sigorderrules.hh"
 #include "sigprint.hh"
 #include "simplify.hh"
 #include "tlib.hh"
@@ -49,6 +49,14 @@ Tree normalizeAddTerm(Tree t)
 #endif
 
     aterm A(t);
+    A.expandCancellations();
+    A.extractSelects();
+    A.extractRemainders();
+    A.extractLerps();
+    A.extractMixSteps();
+    A.extractMixes();
+    A.extractSymmetricMixes();
+    A.extractTpts();
 #ifdef TRACE
     cerr << "ATERM of " << A << endl;
 #endif
@@ -112,25 +120,54 @@ Tree normalizeDelayTerm(Tree s, Tree d)
         return s;
 
     } else if (isSigMul(s, x, y)) {
-        if (getSigOrder(x) < 2) {
+        if (sigs::sigOrder(x) < 2) {
             return /*simplify*/ (sigMul(x, normalizeDelayTerm(y, d)));
-        } else if (getSigOrder(y) < 2) {
+        } else if (sigs::sigOrder(y) < 2) {
             return /*simplify*/ (sigMul(y, normalizeDelayTerm(x, d)));
         } else {
             return sigDelay(s, d);
         }
 
+    } else if (tvec fs; isSigProd(s, fs)) {
+        // Prod(k, ..., x)@d -> Prod(k, ..., x@d) when x is the only factor of order 2 or
+        // more (the last one when there is none), as for k*x ; otherwise the product delayed
+        int j = -1, n = 0;
+        for (int i = 0; i < int(fs.size()); i++) {
+            if (sigs::sigOrder(fs[i]) >= 2) {
+                j = i;
+                n++;
+            }
+        }
+        if (n > 1) {
+            return sigDelay(s, d);
+        }
+        if (j < 0) {
+            j = int(fs.size()) - 1;
+        }
+        tvec ds = fs;
+        ds[j]   = normalizeDelayTerm(fs[j], d);
+        return sigProd(ds);
+
+    } else if (isSigNeg(s, x)) {
+        // (-x)@d -> -(x@d)
+        return sigNeg(normalizeDelayTerm(x, d));
+
     } else if (isSigDiv(s, x, y)) {
-        if (getSigOrder(y) < 2) {
+        if (sigs::sigOrder(y) < 2) {
             return /*simplify*/ (sigDiv(normalizeDelayTerm(x, d), y));
         } else {
             return sigDelay(s, d);
         }
 
     } else if (isSigDelay(s, x, y)) {
-        if (getSigOrder(y) < 2) {
+        if (sigs::sigOrder(y) < 2) {
             // (x@n)@m = x@(n+m) when n is constant
-            return normalizeDelayTerm(x, simplify(sigAdd(d, y)));
+            // Local fold only : d and y are already simplified, and a full
+            // simplify() here would be a transformation inside a transformation
+            // (re-entrant driver on a freshly built tree -- the duplication bug
+            // fixed structurally in tlib 89742b3 ; the neighbouring commented
+            // /*simplify*/ calls show the same doctrine applied historically).
+            return normalizeDelayTerm(x, simplifyExpression(sigAdd(d, y)));
         } else {
             return sigDelay(s, d);
         }

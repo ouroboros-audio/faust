@@ -3,16 +3,16 @@
  Copyright (C) 2021 GRAME, Centre National de Creation Musicale
  ---------------------------------------------------------------------
  This Architecture section is free software; you can redistribute it
- and/or modify it under the terms of the GNU General Public License
- as published by the Free Software Foundation; either version 3 of
+ and/or modify it under the terms of the GNU Lesser General Public License
+ as published by the Free Software Foundation; either version 2.1 of
  the License, or (at your option) any later version.
  
  This program is distributed in the hope that it will be useful,
  but WITHOUT ANY WARRANTY; without even the implied warranty of
  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- GNU General Public License for more details.
+ GNU Lesser General Public License for more details.
  
- You should have received a copy of the GNU General Public License
+ You should have received a copy of the GNU Lesser General Public License
  along with this program; If not, see <http://www.gnu.org/licenses/>.
  
  EXCEPTION : As a special exception, you may create a larger work
@@ -46,7 +46,7 @@ static void runAudio(dsp* dsp, const char* name, int argc, char* argv[])
     audio.init("Test", dsp);
     
     // Create GUI
-    GTKUI gtk_ui = GTKUI((char*)name, &argc, &argv);
+    GTKUI gtk_ui((char*)name, &argc, &argv);
     dsp->buildUserInterface(&gtk_ui);
     
     // Start real-time processing
@@ -62,13 +62,13 @@ static void runAudio(dsp* dsp, const char* name, int argc, char* argv[])
 /**
  * Return the current runtime sample rate.
  *
- * Reproduce the 'SR' definition in platform.lib: SR = min(192000.0, max(1.0, fconstant(int fSamplingFreq, <math.h>)));
+ * Reproduce the 'SR' definition in platform.lib: SR = min(192000.0, max(50.0, fconstant(int fSamplingFreq, <math.h>)));
  *
  * @return the current runtime sample rate.
  */
 inline Box SR()
 {
-    return boxMin(boxReal(192000.0), boxMax(boxReal(1.0), boxFConst(SType::kSInt, "fSamplingFreq", "<math.h>")));
+    return boxMin(boxReal(192000.0), boxMax(boxReal(50.0), boxFConst(SType::kSInt, "fSamplingFreq", "<math.h>")));
 }
 
 /**
@@ -618,11 +618,11 @@ static void test24(int argc, char* argv[])
         audio.init("Organ", dsp);
         
         // Create GUI
-        GTKUI gtk_ui = GTKUI((char*)"Organ", &argc, (char***)&argv);
+        GTKUI gtk_ui((char*)"Organ", &argc, (char***)&argv);
         dsp->buildUserInterface(&gtk_ui);
         
         // Create MIDI controller
-        MidiUI midi_ui = MidiUI(&audio);
+        MidiUI midi_ui(&audio);
         dsp->buildUserInterface(&midi_ui);
         
         // Start real-time processing
@@ -648,7 +648,7 @@ static void test24(int argc, char* argv[])
 static void test25()
 {
     cout << "test25\n";
-    vector<const char*> lang = { "c", "cpp", "cmajor", "codebox", "csharp", "dlang", "fir", "interp", "jax", "jsfx", "julia", "rust", "wast" };
+    vector<const char*> lang = { "c", "cpp", "cmajor", "codebox", "csharp", "dlang", "fir", "interp", "jsfx", "julia", "linen", "nnx", "rust", "wast" };
     // Context has to be created/destroyed each time
     for (const auto& it : lang) {
         createLibContext();

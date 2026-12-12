@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.6.0)
 project (faustgen)
-set (VERSION "1.81")
+set (VERSION "1.90")
 
 set(ROOT ${CMAKE_CURRENT_SOURCE_DIR})
 
@@ -41,10 +41,24 @@ if (NOT DEFINED FAUST)
 endif()
 
 message (STATUS "Using Faust as ${FAUST}")
-execute_process (COMMAND ${FAUST} --includedir OUTPUT_VARIABLE FINC)
+execute_process (
+    COMMAND ${FAUST} --includedir
+    OUTPUT_VARIABLE FINC
+    ERROR_VARIABLE FINC_ERR
+    RESULT_VARIABLE FINC_RESULT)
+message (STATUS "Faust --includedir result: ${FINC_RESULT}")
+message (STATUS "Faust --includedir stdout: [${FINC}]")
+message (STATUS "Faust --includedir stderr: [${FINC_ERR}]")
 string ( STRIP "${FINC}" FAUSTINC )
 message (STATUS "Using Faust include from ${FAUSTINC}")
-execute_process (COMMAND ${FAUST} --libdir OUTPUT_VARIABLE FLIB)
+execute_process (
+    COMMAND ${FAUST} --libdir
+    OUTPUT_VARIABLE FLIB
+    ERROR_VARIABLE FLIB_ERR
+    RESULT_VARIABLE FLIB_RESULT)
+message (STATUS "Faust --libdir result: ${FLIB_RESULT}")
+message (STATUS "Faust --libdir stdout: [${FLIB}]")
+message (STATUS "Faust --libdir stderr: [${FLIB_ERR}]")
 string ( STRIP "${FLIB}" FAUSTLIB )
 message (STATUS "Using Faust libraries from ${FAUSTLIB}")
 
@@ -93,7 +107,20 @@ file (GLOB DSPLIBS ${ROOT}/../../libraries/*.lib)
 ####################################
 # compiler dependent settings
 if (WIN32)
-    set (FAUSTLIBS ${FAUSTLIB}/libfaustwithllvm.lib ${FAUSTLIB}/libOSCFaust.lib)
+    # libfaustwithllvm.lib embeds LLVM but not its system libraries (LLVM 23
+    # needs ntdll.lib): they come from the llvm-config libfaust was built
+    # with (given by MakeRelease.bat), or else are those of LLVM 23.
+    set (LLVM_SYSTEM_LIBS psapi.lib shell32.lib ole32.lib uuid.lib advapi32.lib ws2_32.lib ntdll.lib)
+    if (DEFINED LLVM_CONFIG AND NOT "${LLVM_CONFIG}" STREQUAL "")
+        execute_process (COMMAND ${LLVM_CONFIG} --link-static --system-libs
+                         OUTPUT_VARIABLE LLVM_SYSTEM_LIBS_OUT RESULT_VARIABLE LLVM_SYSTEM_LIBS_RES
+                         OUTPUT_STRIP_TRAILING_WHITESPACE)
+        if (LLVM_SYSTEM_LIBS_RES EQUAL 0 AND NOT "${LLVM_SYSTEM_LIBS_OUT}" STREQUAL "")
+            separate_arguments (LLVM_SYSTEM_LIBS NATIVE_COMMAND "${LLVM_SYSTEM_LIBS_OUT}")
+        endif()
+    endif()
+    message (STATUS "LLVM system libraries: ${LLVM_SYSTEM_LIBS}")
+    set (FAUSTLIBS ${FAUSTLIB}/libfaustwithllvm.lib ${FAUSTLIB}/libOSCFaust.lib ${LLVM_SYSTEM_LIBS})
     set (WINSRC ${MAXSDK}/max-includes/common/dllmain_win.c ${MAXSDK}/max-includes/common/commonsyms.c)
 else()
 
@@ -101,7 +128,22 @@ else()
     set (CMAKE_CXX_FLAGS_RELEASE "-O3")
     
     if(DEFINED FAUST_PATH_IS_ABSOLUTE AND FAUST_PATH_IS_ABSOLUTE MATCHES "1")
-    set (FAUSTLIBS ${FAUSTLIB}/libfaustwithllvm.a ${FAUSTLIB}/libOSCFaust.a)
+    # libfaustwithllvm.a embeds LLVM but not the system libraries it needs (zlib, zstd,
+    # libxml2...): the faust-config next to FAUST, written by the build of that libfaust, gives
+    # them. Without them the link fails, and linking a libLLVM dylib instead puts a second,
+    # different LLVM in the object, where no DSP compiles any more.
+    cmake_path(GET FAUST PARENT_PATH FAUST_BIN_DIR)
+    set (FC_OUTPUT "")
+    if (EXISTS ${FAUST_BIN_DIR}/faust-config)
+        execute_process( COMMAND ${FAUST_BIN_DIR}/faust-config --system-libs OUTPUT_VARIABLE FC_OUTPUT RESULT_VARIABLE FC_RESULT)
+        string(STRIP "${FC_OUTPUT}" FC_OUTPUT)
+        separate_arguments(FC_OUTPUT UNIX_COMMAND "${FC_OUTPUT}")
+    endif()
+    message (STATUS "LLVM system libraries: ${FC_OUTPUT}")
+    set (FAUSTLIBS ${FAUSTLIB}/libfaustwithllvm.a ${FC_OUTPUT} ${FAUSTLIB}/libOSCFaust.a)
+    if (EXISTS /opt/local/lib)
+        list (APPEND FAUSTLIBS -L/opt/local/lib)
+    endif()
     else()
     execute_process( COMMAND faust-config --system-libs OUTPUT_VARIABLE FC_OUTPUT RESULT_VARIABLE FC_RESULT)
     string(REPLACE " " ";" FC_OUTPUT ${FC_OUTPUT})
@@ -114,7 +156,7 @@ endif()
 ####################################
 # Add the faustgen target
 ####################################
-add_library(faustgen MODULE ${ROOT}/src/faustgen~.cpp ${ROOT}/src/faustgen_factory.cpp ${WINSRC} ${DSPLIBS})
+add_library(faustgen MODULE ${ROOT}/src/faustgen~.cpp ${ROOT}/src/faustgen_factory.cpp ${ROOT}/src/faustgen_cache.cpp ${WINSRC} ${DSPLIBS})
 target_include_directories(faustgen PRIVATE ${ROOT}/src/ ${MAXINCL} ${FAUSTINC} ${SNDFILE_INCLUDE_DIRS})
 
 if (APPLE)
@@ -134,12 +176,19 @@ endif()
 if (APPLE)
     set_target_properties (faustgen PROPERTIES 
     # With Max 8.6, the MaxAPI framework is not linked anymore, so a bunch of symbols are undefined, are ignored with the -U flag and will be resolved at runtime.
-    LINK_FLAGS "${MACLIBS} -Wl,-U,_object_attr_getsym,-U,_gensym_tr,-U,_class_attr_addattr_format,-U,_attr_args_process,-U,_object_post,-U,_object_subpatcher,-U,_object_attr_get,-U,_string_new,-U,_outlet_new,-U,_object_new_imp,-U,_atom_getlong,-U,_atom_getobj,-U,_atom_getsym,-U,_atom_gettype,-U,_atom_setfloat,-U,_atom_setsym,-U,_class_addmethod,-U,_class_new,-U,_class_register,-U,_common_symbols_gettable,-U,_dictionary_appendlong,-U,_dictionary_appendstring,-U,_dictionary_getlong,-U,_dictionary_getstring,-U,_gensym,-U,_jbox_get_color,-U,_jbox_get_nextobject,-U,_jbox_get_object,-U,_jbox_get_varname,-U,_jbox_set_varname,-U,_jmouse_getposition_global,-U,_jpatcher_get_firstobject,-U,_jpatcher_set_dirty,-U,_jpopupmenu_additem,-U,_jpopupmenu_create,-U,_jpopupmenu_destroy,-U,_jpopupmenu_popup,-U,_jrgba_set,-U,_locatefile_extended,-U,_object_alloc,-U,_object_attr_setchar,-U,_object_attr_setsym,-U,_object_classname,-U,_object_classname_compare,-U,_object_error_obtrusive,-U,_object_free,-U,_object_method_imp,-U,_object_method_typed,-U,_object_obex_lookup,-U,_open_dialog,-U,_outlet_append,-U,_outlet_bang,-U,_outlet_delete,-U,_outlet_int,-U,_outlet_list,-U,_outlet_nth,-U,_path_createsysfile,-U,_path_opensysfile,-U,_path_setdefault,-U,_path_topathname,-U,_post,-U,_proxy_getinlet,-U,_saveas_dialog,-U,_strncpy_zero,-U,_sysfile_close,-U,_sysfile_readtextfile,-U,_sysfile_setpos,-U,_sysfile_writetextfile,-U,_sysmem_copyptr,-U,_sysmem_freehandle,-U,_sysmem_handlesize,-U,_sysmem_newhandle,-U,_sysmem_newhandleclear,-U,_jbox_set_color,-U,_path_getdefault"
+    LINK_FLAGS "${MACLIBS} -Wl,-U,_object_attr_getsym,-U,_gensym_tr,-U,_class_attr_addattr_format,-U,_attr_args_process,-U,_object_post,-U,_object_subpatcher,-U,_object_attr_get,-U,_string_new,-U,_outlet_new,-U,_object_new_imp,-U,_atom_getlong,-U,_atom_getobj,-U,_atom_getsym,-U,_atom_gettype,-U,_atom_setfloat,-U,_atom_setsym,-U,_class_addmethod,-U,_class_new,-U,_class_register,-U,_common_symbols_gettable,-U,_dictionary_appendlong,-U,_dictionary_appendstring,-U,_dictionary_getlong,-U,_dictionary_getstring,-U,_gensym,-U,_jbox_get_color,-U,_jbox_get_nextobject,-U,_jbox_get_object,-U,_jbox_get_varname,-U,_jbox_set_varname,-U,_jmouse_getposition_global,-U,_jpatcher_get_firstobject,-U,_jpatcher_set_dirty,-U,_jpopupmenu_additem,-U,_jpopupmenu_create,-U,_jpopupmenu_destroy,-U,_jpopupmenu_popup,-U,_jrgba_set,-U,_locatefile_extended,-U,_object_alloc,-U,_object_attr_setchar,-U,_object_attr_setsym,-U,_object_classname,-U,_object_classname_compare,-U,_object_error_obtrusive,-U,_object_free,-U,_object_method_imp,-U,_object_method_typed,-U,_object_obex_lookup,-U,_open_dialog,-U,_outlet_append,-U,_outlet_bang,-U,_outlet_delete,-U,_outlet_int,-U,_outlet_list,-U,_outlet_nth,-U,_path_createsysfile,-U,_path_opensysfile,-U,_path_setdefault,-U,_path_topathname,-U,_post,-U,_proxy_getinlet,-U,_saveas_dialog,-U,_strncpy_zero,-U,_sysfile_close,-U,_sysfile_readtextfile,-U,_sysfile_setpos,-U,_sysfile_writetextfile,-U,_sysmem_copyptr,-U,_sysmem_freehandle,-U,_sysmem_handlesize,-U,_sysmem_newhandle,-U,_sysmem_newhandleclear,-U,_jbox_set_color,-U,_path_getdefault,-U,_atom_getfloat,-U,_clock_new,-U,_clock_fdelay,-U,_clock_unset,-U,_outlet_anything"
     BUNDLE TRUE
     BUNDLE_EXTENSION mxo
     MACOSX_BUNDLE_INFO_PLIST ${ROOT}/Info.plist
     RESOURCE "${DSPLIBS}"
     OUTPUT_NAME faustgen~)
+
+    # The linker signs the binary only, ad hoc, before the libraries are copied in the bundle:
+    # the signature then no longer matches the bundle and Max refuses to load it. Sign the
+    # whole bundle, as the install step does for the package.
+    add_custom_command (TARGET faustgen POST_BUILD
+        COMMAND codesign --sign - --deep --force "$<TARGET_FILE_DIR:faustgen>/../.."
+        VERBATIM)
 
 elseif (WIN32)
     set_target_properties (faustgen PROPERTIES 
@@ -215,7 +264,17 @@ if (APPLE)
 install (
     # not sure this is the right place, but it works...
     CODE  "execute_process (COMMAND codesign --sign - --deep --force ${PACKDIR}/${DST}/faustgen/externals/msp/faustgen\~.mxo)"
-    CODE  "execute_process (COMMAND hdiutil create ${PACKDIR}/${DST}-macosx.dmg -fs HFS+ -srcfolder ${PACKDIR}/${DST} -format UDBZ -ov)"
+    # hdiutil fails now and then with 'Resource busy': try again, as the Faust
+    # package does (build/Makefile, macpack), and fail if it never succeeds.
+    CODE  "foreach (TRY RANGE 1 30)
+               execute_process (COMMAND hdiutil create ${PACKDIR}/${DST}-macosx.dmg -fs HFS+ -srcfolder ${PACKDIR}/${DST} -format UDBZ -ov RESULT_VARIABLE DMG_RESULT)
+               if (DMG_RESULT EQUAL 0)
+                   break ()
+               endif ()
+               execute_process (COMMAND sleep 2)
+           endforeach ()
+           if (NOT DMG_RESULT EQUAL 0)
+               message (FATAL_ERROR \"hdiutil create ${PACKDIR}/${DST}-macosx.dmg failed\")
+           endif ()"
 )
 endif()
-

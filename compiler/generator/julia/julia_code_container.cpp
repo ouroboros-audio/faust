@@ -89,8 +89,7 @@ CodeContainer* JuliaCodeContainer::createContainer(const string& name, int numIn
     } else if (gGlobal->gSchedulerSwitch) {
         throw faustexception("ERROR : Scheduler not supported for Julia\n");
     } else if (gGlobal->gVectorSwitch) {
-        // container = new JuliaVectorCodeContainer(name, numInputs, numOutputs, dst);
-        throw faustexception("ERROR : Vector not supported for Julia\n");
+        container = new JuliaVectorCodeContainer(name, numInputs, numOutputs, dst);
     } else {
         container = new JuliaScalarCodeContainer(name, numInputs, numOutputs, dst, kInt);
     }
@@ -122,10 +121,42 @@ void JuliaCodeContainer::produceClass()
 
     // Missing mathematical functions
     *fOut << "pow(x, y) = x ^ y";
+    // Out of their domain, Julia's math functions throw DomainError where C returns NaN
+    // (sqrt(-1), log(-1), a negative base to a fractional power): these return NaN, as
+    // the C, C++ and WebAssembly backends do
+    tab(n, *fOut);
+    *fOut << "pow(x::AbstractFloat, y::Real) = (x < 0 && !isinteger(y)) ? oftype(x, NaN) : x ^ y";
+    tab(n, *fOut);
+    *fOut << "faust_sqrt(x) = x < 0 ? oftype(float(x), NaN) : sqrt(x)";
+    tab(n, *fOut);
+    *fOut << "faust_log(x) = x < 0 ? oftype(float(x), NaN) : log(x)";
+    tab(n, *fOut);
+    *fOut << "faust_log2(x) = x < 0 ? oftype(float(x), NaN) : log2(x)";
+    tab(n, *fOut);
+    *fOut << "faust_log10(x) = x < 0 ? oftype(float(x), NaN) : log10(x)";
+    tab(n, *fOut);
+    *fOut << "faust_asin(x) = abs(x) > 1 ? oftype(float(x), NaN) : asin(x)";
+    tab(n, *fOut);
+    *fOut << "faust_acos(x) = abs(x) > 1 ? oftype(float(x), NaN) : acos(x)";
+    tab(n, *fOut);
+    *fOut << "faust_acosh(x) = x < 1 ? oftype(float(x), NaN) : acosh(x)";
+    tab(n, *fOut);
+    *fOut << "faust_atanh(x) = abs(x) > 1 ? oftype(float(x), NaN) : atanh(x)";
     tab(n, *fOut);
     *fOut << "rint(x) = round(x, Base.Rounding.RoundNearest)";
     tab(n, *fOut);
+    *fOut << "faust_round(x) = round(x, Base.Rounding.RoundNearestTiesAway)";
+    tab(n, *fOut);
     *fOut << "remainder(x, y) = rem(x, y, Base.Rounding.RoundNearest)";
+    // A float converted to an integer saturates, as in the C++ (arm64) and WebAssembly
+    // backends: 0 for a NaN, the nearest bound of the integer range beyond it. trunc(I, x)
+    // throws InexactError there, which stops the computation.
+    tab(n, *fOut);
+    *fOut << "faust_trunc(::Type{I}, x::AbstractFloat) where {I<:Integer} = isnan(x) ? zero(I) : "
+             "(x >= -float(typemin(I)) ? typemax(I) : (x < float(typemin(I)) ? typemin(I) : "
+             "unsafe_trunc(I, x)))";
+    tab(n, *fOut);
+    *fOut << "faust_trunc(::Type{I}, x::Integer) where {I<:Integer} = trunc(I, x)";
 
     // Merge sub containers
     mergeSubContainers();
@@ -181,7 +212,7 @@ void JuliaCodeContainer::produceClass()
     gGlobal->gJuliaVisitor->Tab(n);
     generateGetSampleRate("getSampleRate", "dsp", false, false)->accept(gGlobal->gJuliaVisitor);
 
-    // Info functions: getNumInputs/getNumOuputs
+    // Info functions: getNumInputs/getNumOutputs
     tab(n, *fOut);
     produceInfoFunctions(n, "", "dsp", false, FunTyped::kDefault, gGlobal->gJuliaVisitor);
 
@@ -291,7 +322,7 @@ void JuliaCodeContainer::produceMetadata(int tabs)
         } else {
             // But the "author" meta data is accumulated, the upper level becomes the main author
             // and sub-levels become "contributor"
-            for (set<Tree>::iterator j = i.second.begin(); j != i.second.end(); j++) {
+            for (set<Tree, treeorder>::iterator j = i.second.begin(); j != i.second.end(); j++) {
                 if (j == i.second.begin()) {
                     tab(tabs + 1, *fOut);
                     *fOut << "declare!(m, \"" << *(i.first) << "\", " << **j << ");";
@@ -316,15 +347,34 @@ JuliaScalarCodeContainer::JuliaScalarCodeContainer(const string& name, int numIn
     fSubContainerType = sub_container_type;
 }
 
-void JuliaScalarCodeContainer::generateCompute(int n)
+void JuliaCodeContainer::generateComputeHeader(int n)
 {
-    // Generates declaration
+    // Each function is its own Julia scope for local type annotations
+    gGlobal->gJuliaVisitor->clearDeclaredLocals();
+
     tab(n, *fOut);
-    *fOut << "@inbounds function compute!(dsp::" << fKlassName << "{T}, " << fFullCount
+    *fOut << "function compute!(dsp::" << fKlassName << "{T}, " << fFullCount
           << subst("::Int32, inputs::AbstractMatrix{$0}, outputs::AbstractMatrix{$0}) where {T}",
                    xfloat());
+    // Bounds checking is switched off around the body, not on the definition:
+    // `@inbounds function f(...) ... end` parses but leaves every check in place.
     tab(n + 1, *fOut);
-    gGlobal->gJuliaVisitor->Tab(n + 1);
+    *fOut << "@inbounds begin";
+    tab(n + 2, *fOut);
+    gGlobal->gJuliaVisitor->Tab(n + 2);
+}
+
+void JuliaCodeContainer::generateComputeFooter(int n)
+{
+    back(1, *fOut);
+    *fOut << "end";  // @inbounds
+    tab(n, *fOut);
+    *fOut << "end" << endl;
+}
+
+void JuliaScalarCodeContainer::generateCompute(int n)
+{
+    generateComputeHeader(n);
 
     // Generates local variables declaration and setup
     generateComputeBlock(gGlobal->gJuliaVisitor);
@@ -339,8 +389,7 @@ void JuliaScalarCodeContainer::generateCompute(int n)
      */
     generatePostComputeBlock(gGlobal->gJuliaVisitor);
 
-    back(1, *fOut);
-    *fOut << "end" << endl;
+    generateComputeFooter(n);
 }
 
 // Vector
@@ -353,18 +402,7 @@ JuliaVectorCodeContainer::JuliaVectorCodeContainer(const string& name, int numIn
 
 void JuliaVectorCodeContainer::generateCompute(int n)
 {
-    // Possibly generate separated functions
-    gGlobal->gJuliaVisitor->Tab(n + 1);
-    tab(n + 1, *fOut);
-    generateComputeFunctions(gGlobal->gJuliaVisitor);
-
-    // Generates declaration
-    tab(n + 1, *fOut);
-    *fOut << "@inbounds function compute!(dsp::" << fKlassName << "{T}, " << fFullCount
-          << subst("::Int32, inputs::AbstractMatrix{$0}, outputs::AbstractMatrix{$0}) where {T}",
-                   xfloat());
-    tab(n + 2, *fOut);
-    gGlobal->gJuliaVisitor->Tab(n + 2);
+    generateComputeHeader(n);
 
     // Generates local variables declaration and setup
     generateComputeBlock(gGlobal->gJuliaVisitor);
@@ -372,6 +410,5 @@ void JuliaVectorCodeContainer::generateCompute(int n)
     // Generates the DSP loop
     fDAGBlock->accept(gGlobal->gJuliaVisitor);
 
-    back(1, *fOut);
-    *fOut << "end";
+    generateComputeFooter(n);
 }

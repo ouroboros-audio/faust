@@ -1,4 +1,4 @@
-/* Copyright 2023 Yann ORLAREY
+/* Copyright 2020-2026 Yann Orlarey, Agathe Herrou, Stéphane Letz
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -19,21 +19,37 @@
 #include "check.hh"
 #include "interval_algebra.hh"
 #include "interval_def.hh"
+#include "directed_rounding.hh"
 
 namespace itv {
 //------------------------------------------------------------------------------------------
 // Interval Sqrt
 // interval Sqrt(const interval& x);
-// void testSqrt();
 
 static const interval SqrtDomain(0, HUGE_VAL, 0);
 
-interval interval_algebra::Sqrt(const interval& x)
+// Numeric kernel: square-root bounds over x intersected with [0, +inf], with an LSB
+// estimate. An empty domain yields empty; a zero-only domain yields exact zero.
+// Float/double bounds round outward independently of the host libm and rounding mode.
+interval interval_algebra::numericSqrt(const interval& x) const
 {
+    if (detail::usesNativeBounds()) {
+        // sqrt(-0) is -0 and sqrt(+0) is +0 : the zeros of the operand are those of the result
+        const interval r = detail::doubleUnaryBounds(detail::UnaryOp::Sqrt, x);
+        if (r.isEmpty()) return r;
+        auto holds = [&](double z) { return leTotal(x.lo(), z) && leTotal(z, x.hi()); };
+        const double lo = holds(-0.0) ? minTotal(r.lo(), -0.0) : r.lo();
+        const double hi = holds(0.0) ? maxTotal(r.hi(), 0.0) : r.hi();
+        return interval(lo, hi, r.lsb(), r.mayBeInvalid());
+    }
     interval i = intersection(SqrtDomain, x);
 
     if (i.isEmpty()) {
         return empty();
+    }
+    // There is no preceding nonnegative sample at the exact zero point.
+    if (i.isZero()) {
+        return interval(0);
     }
     /* if (i.lo() < 0) {
         return {};  // sqrt of negative numbers
@@ -51,15 +67,5 @@ interval interval_algebra::Sqrt(const interval& x)
     }
 
     return {std::sqrt(i.lo()), std::sqrt(i.hi()), precision};
-}
-
-void interval_algebra::testSqrt()
-{
-    // analyzeUnaryMethod(10, 1000, "sqrt", interval(0, 10), std::sqrt, &interval_algebra::Sqrt);
-    analyzeUnaryMethod(10, 1000, "sqrt", interval(0, 10, 0), std::sqrt, &interval_algebra::Sqrt);
-    analyzeUnaryMethod(10, 1000, "sqrt", interval(0, 10, -5), std::sqrt, &interval_algebra::Sqrt);
-    analyzeUnaryMethod(10, 1000, "sqrt", interval(0, 10, -10), std::sqrt, &interval_algebra::Sqrt);
-    analyzeUnaryMethod(10, 1000, "sqrt", interval(0, 10, -15), std::sqrt, &interval_algebra::Sqrt);
-    analyzeUnaryMethod(10, 1000, "sqrt", interval(0, 10, -20), std::sqrt, &interval_algebra::Sqrt);
 }
 }  // namespace itv

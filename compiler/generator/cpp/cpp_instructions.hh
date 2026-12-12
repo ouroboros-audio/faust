@@ -51,6 +51,7 @@ class CPPInstVisitor : public TextInstVisitor {
     {
         // Mark all math.h functions as generated...
         gFunctionSymbolTable["abs"] = true;
+        gFunctionSymbolTable["faust_wrap_abs"] = true;  // defined by the container
 
         gFunctionSymbolTable["max_i"] = true;
         gFunctionSymbolTable["min_i"] = true;
@@ -65,6 +66,7 @@ class CPPInstVisitor : public TextInstVisitor {
         gFunctionSymbolTable["cosf"]       = true;
         gFunctionSymbolTable["expf"]       = true;
         gFunctionSymbolTable["exp10f"]     = true;
+        gFunctionSymbolTable["exp2f"]      = true;
         gFunctionSymbolTable["floorf"]     = true;
         gFunctionSymbolTable["fmodf"]      = true;
         gFunctionSymbolTable["logf"]       = true;
@@ -76,6 +78,12 @@ class CPPInstVisitor : public TextInstVisitor {
         gFunctionSymbolTable["sinf"]       = true;
         gFunctionSymbolTable["sqrtf"]      = true;
         gFunctionSymbolTable["tanf"]       = true;
+        gFunctionSymbolTable["sinhf"]      = true;
+        gFunctionSymbolTable["coshf"]      = true;
+        gFunctionSymbolTable["tanhf"]      = true;
+        gFunctionSymbolTable["asinhf"]     = true;
+        gFunctionSymbolTable["acoshf"]     = true;
+        gFunctionSymbolTable["atanhf"]     = true;
 
         // Double version
         gFunctionSymbolTable["fabs"]      = true;
@@ -87,6 +95,7 @@ class CPPInstVisitor : public TextInstVisitor {
         gFunctionSymbolTable["cos"]       = true;
         gFunctionSymbolTable["exp"]       = true;
         gFunctionSymbolTable["exp10"]     = true;
+        gFunctionSymbolTable["exp2"]      = true;
         gFunctionSymbolTable["floor"]     = true;
         gFunctionSymbolTable["fmod"]      = true;
         gFunctionSymbolTable["log"]       = true;
@@ -98,6 +107,12 @@ class CPPInstVisitor : public TextInstVisitor {
         gFunctionSymbolTable["sin"]       = true;
         gFunctionSymbolTable["sqrt"]      = true;
         gFunctionSymbolTable["tan"]       = true;
+        gFunctionSymbolTable["sinh"]      = true;
+        gFunctionSymbolTable["cosh"]      = true;
+        gFunctionSymbolTable["tanh"]      = true;
+        gFunctionSymbolTable["asinh"]     = true;
+        gFunctionSymbolTable["acosh"]     = true;
+        gFunctionSymbolTable["atanh"]     = true;
 
         // Quad version
         gFunctionSymbolTable["fabsl"]      = true;
@@ -109,6 +124,7 @@ class CPPInstVisitor : public TextInstVisitor {
         gFunctionSymbolTable["cosl"]       = true;
         gFunctionSymbolTable["expl"]       = true;
         gFunctionSymbolTable["exp10l"]     = true;
+        gFunctionSymbolTable["exp2l"]      = true;
         gFunctionSymbolTable["floorl"]     = true;
         gFunctionSymbolTable["fmodl"]      = true;
         gFunctionSymbolTable["logl"]       = true;
@@ -120,6 +136,12 @@ class CPPInstVisitor : public TextInstVisitor {
         gFunctionSymbolTable["sinl"]       = true;
         gFunctionSymbolTable["sqrtl"]      = true;
         gFunctionSymbolTable["tanl"]       = true;
+        gFunctionSymbolTable["sinhl"]      = true;
+        gFunctionSymbolTable["coshl"]      = true;
+        gFunctionSymbolTable["tanhl"]      = true;
+        gFunctionSymbolTable["asinhl"]     = true;
+        gFunctionSymbolTable["acoshl"]     = true;
+        gFunctionSymbolTable["atanhl"]     = true;
 
         // Fx version
         gFunctionSymbolTable["fabsfx"]      = true;
@@ -174,6 +196,12 @@ class CPPInstVisitor : public TextInstVisitor {
         fPolyMathLibTable["sinf"]       = "std::sin";
         fPolyMathLibTable["sqrtf"]      = "std::sqrt";
         fPolyMathLibTable["tanf"]       = "std::tan";
+        fPolyMathLibTable["sinhf"]      = "std::sinh";
+        fPolyMathLibTable["coshf"]      = "std::cosh";
+        fPolyMathLibTable["tanhf"]      = "std::tanh";
+        fPolyMathLibTable["asinhf"]     = "std::asinh";
+        fPolyMathLibTable["acoshf"]     = "std::acosh";
+        fPolyMathLibTable["atanhf"]     = "std::atanh";
 
         fPolyMathLibTable["isnanf"] = "std::isnan";
         fPolyMathLibTable["isinff"] = "std::isinf";
@@ -204,6 +232,12 @@ class CPPInstVisitor : public TextInstVisitor {
         fPolyMathLibTable["sin"]       = "std::sin";
         fPolyMathLibTable["sqrt"]      = "std::sqrt";
         fPolyMathLibTable["tan"]       = "std::tan";
+        fPolyMathLibTable["sinh"]      = "std::sinh";
+        fPolyMathLibTable["cosh"]      = "std::cosh";
+        fPolyMathLibTable["tanh"]      = "std::tanh";
+        fPolyMathLibTable["asinh"]     = "std::asinh";
+        fPolyMathLibTable["acosh"]     = "std::acosh";
+        fPolyMathLibTable["atanh"]     = "std::atanh";
 
         fPolyMathLibTable["isnan"] = "std::isnan";
         fPolyMathLibTable["isinf"] = "std::isinf";
@@ -234,6 +268,12 @@ class CPPInstVisitor : public TextInstVisitor {
         fPolyMathLibTable["sinl"]       = "std::sin";
         fPolyMathLibTable["sqrtl"]      = "std::sqrt";
         fPolyMathLibTable["tanl"]       = "std::tan";
+        fPolyMathLibTable["sinhl"]      = "std::sinh";
+        fPolyMathLibTable["coshl"]      = "std::cosh";
+        fPolyMathLibTable["tanhl"]      = "std::tanh";
+        fPolyMathLibTable["asinhl"]     = "std::asinh";
+        fPolyMathLibTable["acoshl"]     = "std::acosh";
+        fPolyMathLibTable["atanhl"]     = "std::atanh";
 
         fPolyMathLibTable["isnanl"] = "std::isnan";
         fPolyMathLibTable["isinfl"] = "std::isinf";
@@ -396,8 +436,8 @@ class CPPInstVisitor : public TextInstVisitor {
             gFunctionSymbolTable[inst->fName] = true;
         }
 
-        // Defined as macro in the architecture file...
-        if (checkMinMax(inst->fName)) {
+        // Defined as macro in the architecture file, or a helper of the real max and min
+        if (checkMinMax(inst->fName) || isFaustMinMaxHelper(inst->fName)) {
             return;
         }
 
@@ -453,6 +493,19 @@ class CPPInstVisitor : public TextInstVisitor {
 
     virtual void visit(BinopInst* inst)
     {
+        // An Int32 shift that the operands do not prove defined (fWrap, sumLayout.hh) : the
+        // faust_wrap_* helpers the container defines
+        if ((inst->fOpcode == kLsh || inst->fOpcode == kARsh || inst->fOpcode == kLRsh) && inst->fWrap &&
+            isInt32Type(TypingVisitor::getType(inst->fInst1))) {
+            *fOut << ((inst->fOpcode == kLsh)    ? "faust_wrap_shl("
+                      : (inst->fOpcode == kARsh) ? "faust_wrap_shr("
+                                                 : "faust_wrap_ushr(");
+            inst->fInst1->accept(this);
+            *fOut << ", ";
+            inst->fInst2->accept(this);
+            *fOut << ")";
+            return;
+        }
         // Special case for 'logical right-shift'
         if (strcmp(gBinOpTable[inst->fOpcode]->fName, ">>>") == 0) {
             Typed::VarType type = TypingVisitor::getType(inst->fInst1);
@@ -467,6 +520,35 @@ class CPPInstVisitor : public TextInstVisitor {
             *fOut << ") >> ";
             inst->fInst2->accept(this);
             *fOut << "))";
+        } else if ((inst->fOpcode == kAdd || inst->fOpcode == kSub || inst->fOpcode == kMul) &&
+                   isInt32Type(TypingVisitor::getType(inst)) && !fLoopIncrement && inst->fWrap) {
+            // Int32 add/sub/mul must wrap in two's complement (the integer
+            // noise LCG relies on it) but signed overflow is UB in C++, so
+            // they render as the faust_wrap_* helpers the container defines.
+            // The type of the result decides : a comparison (a bool) minus an
+            // int is an Int32 operation. Int64 arithmetic keeps the plain infix
+            // rendering, and so does an operation whose operands are proved not to
+            // overflow (fWrap false, sumLayout.hh).
+            *fOut << ((inst->fOpcode == kAdd)   ? "faust_wrap_add("
+                      : (inst->fOpcode == kSub) ? "faust_wrap_sub("
+                                                : "faust_wrap_mul(");
+            inst->fInst1->accept(this);
+            *fOut << ", ";
+            inst->fInst2->accept(this);
+            *fOut << ")";
+        } else {
+            TextInstVisitor::visit(inst);
+        }
+    }
+
+    // An Int32 negation wraps too : -INT_MIN is INT_MIN, signed overflow being undefined
+    // in C/C++, it renders as 0 - x through faust_wrap_sub.
+    virtual void visit(NegInst* inst)
+    {
+        if (isInt32Type(TypingVisitor::getType(inst->fInst)) && inst->fWrap) {
+            *fOut << "faust_wrap_sub(0, ";
+            inst->fInst->accept(this);
+            *fOut << ")";
         } else {
             TextInstVisitor::visit(inst);
         }
@@ -486,10 +568,15 @@ class CPPInstVisitor : public TextInstVisitor {
         }
     }
 
+    // Only -ftz 2 creates bitcasts: float to int32, or double to int64. Taking
+    // the address of the operand fails on an expression (an rvalue) and breaks
+    // strict aliasing, so the bits are copied by the faust_float_bits and
+    // faust_double_bits helpers that CPPCodeContainer emits in that mode.
     virtual void visit(BitcastInst* inst)
     {
-        std::string type = fTypeManager->generateType(inst->fType);
-        *fOut << "*reinterpret_cast<" << type << "*>(&";
+        Typed::VarType type = inst->fType->getType();
+        faustassert(type == Typed::kInt32 || type == Typed::kInt64);
+        *fOut << ((type == Typed::kInt32) ? "faust_float_bits(" : "faust_double_bits(");
         inst->fInst->accept(this);
         *fOut << ")";
     }

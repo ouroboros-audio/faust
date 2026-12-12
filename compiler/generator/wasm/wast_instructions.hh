@@ -23,6 +23,7 @@
 #define _WAST_INSTRUCTIONS_H
 
 #include <ostream>
+#include <set>
 
 #include "was_instructions.hh"
 
@@ -30,6 +31,9 @@
 
 class WASTInstVisitor : public TextInstVisitor, public WASInst {
    private:
+    // Local variables that are arrays of pointers
+    std::set<std::string> fPtrPtrLocals;
+
     std::string type2String(Typed::VarType type)
     {
         if (isIntOrPtrType(type) || isBoolType(type)) {
@@ -76,8 +80,10 @@ class WASTInstVisitor : public TextInstVisitor, public WASInst {
     template <class T>
     std::string checkReal(T val)
     {
-        if (std::isinf(val)) {
-            return "inf";
+        if (std::isnan(val)) {
+            return "nan";
+        } else if (std::isinf(val)) {
+            return (val < 0) ? "-inf" : "inf";
         } else {
             return TAux(val);
         }
@@ -128,6 +134,9 @@ class WASTInstVisitor : public TextInstVisitor, public WASInst {
                 fStructOffset += gGlobal->audioSampleSize();
             } else {
                 *fOut << "(local $" << name << " " << type2String(inst->fType->getType()) << ")";
+                if (isRealPtrPtrType(inst->fType->getType())) {
+                    fPtrPtrLocals.insert(name);
+                }
                 // Local variable declaration has been previously separated as 'pure declaration'
                 // first, followed by 'store' later on (done in MoveVariablesInFront3)
                 faustassert(inst->fValue == nullptr);
@@ -186,8 +195,6 @@ class WASTInstVisitor : public TextInstVisitor, public WASInst {
         // Already generated
         if (fFunctionSymbolTable.find(inst->fName) != fFunctionSymbolTable.end()) {
             return;
-        } else {
-            fFunctionSymbolTable[inst->fName] = true;
         }
 
         // Math library functions are part of the 'global' module, 'fmod', 'log10' and 'remainder'
@@ -196,23 +203,27 @@ class WASTInstVisitor : public TextInstVisitor, public WASInst {
             MathFunDesc desc = fMathLibTable[inst->fName];
             if (desc.fMathMode == MathFunDesc::Gen::kExtMath ||
                 desc.fMathMode == MathFunDesc::Gen::kExtWAS) {
+                fFunctionSymbolTable[inst->fName] = true;
                 tab(fTab, *fOut);
                 // Possibly map fastmath functions, emcc compiled functions are prefixed with '_'
-                *fOut << "(import $" << inst->fName << " \"env\" \""
-                      << "_" << gGlobal->getMathFunction(inst->fName) << "\" (param ";
+                *fOut << "(import \"env\" \"_" << gGlobal->getMathFunction(inst->fName)
+                      << "\" (func $" << inst->fName << " (param ";
                 for (int i = 0; i < desc.fArgs; i++) {
                     *fOut << type2String(desc.fTypeIn);
                     if (i < desc.fArgs - 1) {
                         *fOut << " ";
                     }
                 }
-                *fOut << ") (result " << type2String(desc.fTypeOut) << "))";
+                *fOut << ") (result " << type2String(desc.fTypeOut) << ")))";
                 return;
             }
         }
 
-        // Complete function
+        // Complete function. A prototype (empty code) writes nothing and is not marked: the
+        // declarations list the prototype of 'min_i' and 'max_i' before their definition, which
+        // instanceConstants and the other functions out of 'compute' call (compute inlines them)
         if (inst->fCode->fCode.size() != 0) {
+            fFunctionSymbolTable[inst->fName] = true;
             tab(fTab, *fOut);
             *fOut << "(func $" << generateFunName(inst->fName) << " ";
             generateFunDefArgs(inst);
@@ -262,12 +273,12 @@ class WASTInstVisitor : public TextInstVisitor, public WASInst {
 
     virtual void visit(TeeVarInst* inst)
     {
-        // 'tee_local' is generated the first time the variable is used
+        // 'local.tee' is generated the first time the variable is used
         // All future access simply use a local.get
         std::string name = inst->getName();
 
         if (fTeeMap.find(name) == fTeeMap.end()) {
-            *fOut << "(tee_local $" << name << " ";
+            *fOut << "(local.tee $" << name << " ";
             inst->fValue->accept(this);
             *fOut << ")";
             fTeeMap[name] = true;
@@ -412,21 +423,24 @@ class WASTInstVisitor : public TextInstVisitor, public WASInst {
                 }
             } else {
                 // Local variable
+                // An array of pointers (like the soundfile buffers) uses 4 bytes items,
+                // whatever the sample size
+                int           shift = (fPtrPtrLocals.count(indexed->getName()) > 0) ? 2 : offStrNum;
                 Int32NumInst* num;
                 if ((num = dynamic_cast<Int32NumInst*>(indexed->getIndex()))) {
                     // Hack for 'soundfile'
                     DeclareStructTypeInst* struct_type = isStructType(indexed->getName());
-                    *fOut << "(i32.add (local.get " << indexed->getName();
+                    *fOut << "(i32.add (local.get $" << indexed->getName();
                     if (struct_type) {
                         *fOut << ") (i32.const " << struct_type->fType->getOffset(num->fNum);
                     } else {
-                        *fOut << ") (i32.const " << (num->fNum << offStrNum);
+                        *fOut << ") (i32.const " << (num->fNum << shift);
                     }
                     *fOut << "))";
                 } else {
-                    *fOut << "(i32.add (local.get " << indexed->getName() << ") (i32.shl ";
+                    *fOut << "(i32.add (local.get $" << indexed->getName() << ") (i32.shl ";
                     indexed->getIndex()->accept(this);
-                    *fOut << " (i32.const " << offStrNum << ")))";
+                    *fOut << " (i32.const " << shift << ")))";
                 }
             }
         }
@@ -534,7 +548,9 @@ class WASTInstVisitor : public TextInstVisitor, public WASInst {
                     inst->fInst->accept(this);
                     *fOut << ")";
                 } else {
-                    *fOut << "(i32.trunc_" << realStr << "_s ";
+                    // Saturating: i32.trunc_f32_s traps on a NaN or a value out of
+                    // the int range, which stops the module
+                    *fOut << "(i32.trunc_sat_" << (isF64(type) ? "f64" : "f32") << "_s ";
                     inst->fInst->accept(this);
                     *fOut << ")";
                 }
@@ -552,11 +568,13 @@ class WASTInstVisitor : public TextInstVisitor, public WASInst {
                     dump2FIR(inst);
                     faustassert(false);
                 } else if (isInt64Type(type)) {
-                    *fOut << "(" << realStr << ".convert_i64_s ";
+                    *fOut << "(" << (isF64(inst->fType->getType()) ? "f64" : "f32")
+                          << ".convert_i64_s ";
                     inst->fInst->accept(this);
                     *fOut << ")";
                 } else if (isInt32Type(type) || isBoolType(type)) {
-                    *fOut << "(" << realStr << ".convert_i32_s ";
+                    *fOut << "(" << (isF64(inst->fType->getType()) ? "f64" : "f32")
+                          << ".convert_i32_s ";
                     inst->fInst->accept(this);
                     *fOut << ")";
                 } else {
@@ -627,7 +645,8 @@ class WASTInstVisitor : public TextInstVisitor, public WASInst {
                 if (checkMinMax(desc.fName)) {
                     generateMinMax(inst->fArgs, desc.fName);
                 } else {
-                    *fOut << "(" << realStr << "." << desc.fName << " ";
+                    *fOut << "(" << (isF64(desc.fTypeOut) ? "f64" : "f32") << "." << desc.fName
+                          << " ";
                 }
             } else {
                 *fOut << "(call $" << inst->fName << " ";
@@ -683,12 +702,12 @@ class WASTInstVisitor : public TextInstVisitor, public WASInst {
             inst->fCond->accept(this);
         }
         // Compile 'then'
-        *fOut << " ";
+        *fOut << " (then ";
         inst->fThen->accept(this);
         // Compile 'else'
-        *fOut << " ";
+        *fOut << ") (else ";
         inst->fElse->accept(this);
-        *fOut << ")";
+        *fOut << "))";
     }
 
     // Conditional : if
@@ -707,12 +726,12 @@ class WASTInstVisitor : public TextInstVisitor, public WASInst {
         }
         fTab++;
         tab(fTab, *fOut);
-        *fOut << "(block ";
+        *fOut << "(then ";
         inst->fThen->accept(this);
         *fOut << ")";
         if (inst->fElse->fCode.size() > 0) {
             tab(fTab, *fOut);
-            *fOut << "(block ";
+            *fOut << "(else ";
             inst->fElse->accept(this);
             *fOut << ")";
         }
@@ -753,7 +772,7 @@ class WASTInstVisitor : public TextInstVisitor, public WASInst {
         // Loop counter test and possibly branch out
         *fOut << "(if ";
         inst->fEnd->accept(this);
-        *fOut << " (br $for-in-" << name << ") (br $for-out-" << name << "))";
+        *fOut << " (then (br $for-in-" << name << ")) (else (br $for-out-" << name << ")))";
         tab(fTab, *fOut);
 
         fTab--;

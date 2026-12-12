@@ -42,9 +42,9 @@
 #include "loopDetector.hh"
 #include "property.hh"
 #include "smartpointer.hh"
+#include "sigs-state.hh"
 #include "sourcereader.hh"
 
-class Occur;
 
 class AudioType;
 typedef P<AudioType> Type;
@@ -63,7 +63,8 @@ class Garbageable;
 struct DispatchVisitor;
 class WASTInstVisitor;
 class WASMInstVisitor;
-class JAXInstVisitor;
+class NNXInstVisitor;
+class LinenInstVisitor;
 class JuliaInstVisitor;
 class JSFXInstVisitor;
 class AssemblyScriptInstVisitor;
@@ -84,8 +85,8 @@ struct comp_str {
     bool operator()(Tree s1, Tree s2) const { return (strcmp(tree2str(s1), tree2str(s2)) < 0); }
 };
 
-typedef std::map<Tree, std::set<Tree>, comp_str> MetaDataSet;
-typedef std::map<Tree, std::set<Tree>>           FunMDSet;  // foo -> {(file/foo/key,value)...}
+typedef std::map<Tree, std::set<Tree, treeorder>, comp_str> MetaDataSet;
+typedef std::map<Tree, std::set<Tree, treeorder>, treeorder>           FunMDSet;  // foo -> {(file/foo/key,value)...}
 
 // Global outside of the global context
 extern std::vector<std::string> gWarningMessages;
@@ -191,6 +192,8 @@ struct StatsTimer {
 #endif
 
 // Global singleton like compiler state
+class Occur;
+
 struct global {
     // Parsing
     SourceReader           gReader;
@@ -227,10 +230,16 @@ struct global {
     // compilation options
     bool        gDetailsSwitch;   // -d option
     bool        gDrawSignals;     // -sg option
+    bool        gDrawSuperNodes;  // -sng option (super-node DAG of -ls)
+    int         gSchedulingStrategy;  // -ss <n> classic emission order (0=df 1=bf 2=sp 3=rb 4=dfcycles 5=bfcycles)
     bool        gDrawRetiming;    // -rg option
     bool        gDrawRouteFrame;  // -drf option
     bool        gShadowBlur;      // -blur option, note: svg2pdf doesn't like the blur filter
     bool        gScaledSVG;       // -sc option, to draw scaled SVG files
+    int         gSVGStepSamples;  // -sst <n> option, number of samples shown in steppable SVG
+    std::string gSVGStepInput;    // -ssi <expr> option, Faust expression of the test signal
+    std::vector<std::string> gSVGStepControls;  // -ssc <label=value[@n]> options, control changes
+    int         gSVGStepOffset;   // -sso <s> option, first sample shown in steppable SVG
     std::string gStyleFile;
     bool        gStripDocSwitch;  // -stripmdoc option, Strip <mdoc> content from doc listings
     int         gFoldThreshold;  // -f option, global complexity threshold before activating folding
@@ -273,7 +282,8 @@ struct global {
     int  gMaxCopyDelay;       // -mcd threshold
     int  gMaxDenseDelay;      // -mdd threshold
     int  gMinDensity;         // -mdy threshold
-    int  gFloatSize;  // -single/double/quad/fx option (1 for 'float', 2 for 'double', 3 for 'quad',
+    bool& gNoCert = sigs::g.gNoCertification;  // -nocert option, see sigs-state.hh
+    int& gFloatSize = sigs::g.gFloatSize;  // -single/double/quad/fx option (1 for 'float', 2 for 'double', 3 for 'quad',
                       // 4 for 'fixed-point')
     int  gFixedPointSize;          // -fx-size (-1 by default = not used)
     int  gFixedPointMSB;           // max value of MSB in -fx mode
@@ -283,11 +293,70 @@ struct global {
     bool gNoVirtual;  // -nvi option, when compiled with the C++ backend, does not add the 'virtual'
                       // keyword
     int  gMemoryManager;  // -memX options
-    bool gRangeUI;   // -rui option, whether to generate code to limit vslider/hslider/nentry values
+    bool gRangeUI;   // vslider/hslider/nentry limited to their range, buttons and checkboxes read as 0 or 1 (default, -norui)
                      // in [min..max] range
     bool gFreezeUI;  // -fui option, whether to freeze vslider/hslider/nentry to a given value (init
                      // value by default)
+    bool gEtaHarvest;     // -eta option, normalization loop with the eta harvest (a projection
+                          // whose definition no longer references its group is replaced by the
+                          // definition: the recursion and its state disappear)
+    int  gEtaIterations;  // -etai option, iteration budget of the normalization loop (default 1;
+                          // the AC judge may stop earlier)
+    bool gEtaRegroup;     // -etar option, re-partition the letrecs along the projection SCCs
+                          // inside the normalization loop (implies -eta)
+    int  gStagingOps;     // -stage <n> option, ocpp emission : a single-use expression of n
+                          // operations or more gains a temporary (0 = inline whatever the size)
+    int  gTempOps;        // -temp <n> option, structural staging : sigTemp barriers placed at
+                          // normalization on single-use expressions of n operations or more
+                          // (1 = every operation, the SSA form ; 0 = off)
+    bool gReassoc;        // -reassoc option : late state-join reassociation of the sums inside
+                          // single-definition recursive groups (off-path terms first and flat,
+                          // state-dependent terms joined last -- minimal recurrence chain)
+    bool gRingPreload;    // -rp option : ring reads leave as a burst at the head of the loop
+                          // body, a register move stays at the original slot
+    bool gPrintSignature;  // -sig option : print the program's static signature (one line)
+    bool gLazySelect;
+    bool gSelectN;     // -lazyselect option : select2 branches generate per-node conditions
+    bool gGateEquiv;      // -gatequiv : canonical form of the gated signal -- c*y and
+                          // select2(c,0,y) are two spellings of one object, the exclusive
+                          // stateless crown weight picks the form (spec LA-PAIRE-CANONIQUE)
+                          // (stopped at state boundaries), so the emitter's guarded statements
+                          // skip the STATELESS crowns of unselected branches -- the stateful
+                          // parts keep Faust's strict semantics (state ticks unconditionally)
+    bool gLoopSplit;  // -ls option (ocpp, experimental): emit the materialized-signal DAG as
+                      // separate loops (one per recursive group / delayed / shared signal /
+                      // output) instead of one big sample loop
+    bool gLowerSums;  // -lsum : butterfly lowering of the revealed sums
+    bool gMatrixRows;  // -mxr : matrix-row regime for dense coefficient
+                       // families (spec LA-FORME-MATRICE) -- spares them
+                       // from the sum lowering and, under -ls, emits
+                       // recurrence-carried rows as table dot products
+    bool gIIRTransposed;  // -iirt : transposed all-pole emission of the IIRs
+    int  gLSSched;         // -ls-sched option: intra-loop op scheduling strategy,
+                           // 0 = df (depth-first, the control), 1 = bf (breadth-first levels),
+                           // 2 = model (pressure-aware list scheduler under R/U)
+    int  gLSRegisters;     // -ls-R option: register budget for the model scheduler (default 20)
+    int  gLSWidth;         // -ls-U option: superscalar width for the model scheduler (default 4)
+    bool gLSFuse;          // -ls-fuse option: greedy single-consumer fusion of the super-node
+                           // partition before emission
+    bool gLSAdopt;         // -ls-adopt option: outputs join their producing block's loop
+                           // (opt-in : measured x1.26-1.83 against on ten fusion lanes)
+    int  gLSFuseOps;       // -ls-fuse-ops option: compile-time guard on fused-block op count
+    int  gMinDelay;        // -mindelay option (ocpp, experimental): SEMANTIC delay floor --
+                           // large variable delays (certified dmin < K, dmax >= 32*K) get a real
+                           // max(d, K) so their certified minimum reaches K; with K >= gVecSize
+                           // the d<N freedom then cuts their feedback cycles (proof carried by
+                           // the interval system). Changes the sound of sub-K settings: opt-in.
+    int  gLSCl;            // -ls-cl option: per-loop per-chunk overhead in the fusion cost
+                           // oracle (default 20 cycles)
+    int  gLSSpillW;        // -ls-spill option: cycles charged per register-cycle above R in the
+                           // oracle (the spill proxy, default 4)
+    int  gLSLoadW;         // -ls-load option: issue slots charged per buffer load in the oracle
+                           // (0 = loads free, default 1)
     int  gFTZMode;   // -ftz option, 0 = no (default), 1 = fabs based, 2 = mask based (fastest)
+    double gHashLoadFactor;  // -hlf option, tlib CTree/Symbol hash table growth threshold
+                              // (0.7 by default, see TLIB.md §1) : purely an internal
+                              // compiler performance knob, never affects generated code
     bool gInPlace;   // -inpl option, add cache to input for correct in-place computations
     bool gStrictSelect;  // -sts option, generate strict code for 'selectX' even for stateless
                          // branches (both are computed)
@@ -314,6 +383,10 @@ struct global {
 
     // Backend configuration
     std::string gOutputLang;            // Chosen backend
+
+    // The NNX and Linen backends share the Python/JAX code generators
+    bool isPythonBackend() const { return (gOutputLang == "nnx") || (gOutputLang == "linen"); }
+
     bool        gAllowForeignFunction;  // Can use foreign functions
     bool        gAllowForeignConstant;  // Can use foreign constant
     bool        gAllowForeignVar;       // Can use foreign variable
@@ -330,6 +403,19 @@ struct global {
     std::string gFastMathLib;  // -fm faster version of some mathematical functions (pow/exp/log),
                                // the fastmath code mapping file
     bool gMathApprox;  // -mapp option, simpler/faster versions of 'floor/fmod/remainder' functions
+    bool gShareSums;   // the dense sums factored and their common sub-sums shared (default, -noshs)
+    bool gExactWeights;  // -xw option, (1 + w) * y written w * y + y, w read exactly
+    bool gCallMemo;      // the costly calls whose arguments settle, called again only when one changed (default, -nomc)
+    bool gInlineMath;    // the mathematical functions written without a call where the interval of the argument allows (default, -noim)
+    bool gSettledRegime; // the cone of the smoothers computed once per block when they have all settled (default, -nost)
+    bool gIntNarrowing;  // the conversions to int of reals computed from integers, written in integers (default, -noin)
+    bool gReciprocals;   // the divisions by a slow or shared divisor by its reciprocal (default, -norcp)
+    bool gGuardedTemps;  // the temporaries read in one branch of a slow select2 computed under it (default, -nogt)
+    double gMinCertifiedSeconds;  // -mcs option, the shortest certified duration accepted (10 s)
+    bool gSumLanes;      // the long sums in interleaved partial sums (default, -nosl)
+    bool gLateTaps;      // the late term of a real filter added last (default, -nolt)
+    bool gFamilies;      // the sum families emitted as loops (ocpp, default, -nofam)
+    int  gFamilySplit;   // -fam-split option, the nodes of a member from which its loop is split (24)
     bool gNeedManualPow;     // If manual pow(x, y) generation when y is an integer is needed
     bool gRemoveVarAddress;  // If use of variable addresses (like &foo or &foo[n]) have to be
                              // removed
@@ -346,9 +432,6 @@ struct global {
     std::string
         gVHDLComponentsFile;  // -vhdl-operators, a config file to replace specific operators
 
-    int gWideningLimit;   // Max number of iterations before interval widening
-    int gNarrowingLimit;  // Max number of iterations to compute interval widener
-
     std::map<std::string, std::string> gFastMathLibTable;  // Mapping table for fastmath functions
     std::map<std::string, bool>        gMathForeignFunctions;  // Map of math foreign functions
 
@@ -358,9 +441,8 @@ struct global {
     bool gLstMdocTagsSwitch;      // mdoc listing management
     bool gLstDistributedSwitch;   // mdoc listing management
 
-    std::unordered_map<Tree, std::set<Tree>> gDependencies;
+    std::unordered_map<Tree, std::set<Tree, treeorder>> gDependencies;
 
-    bool gAutoDifferentiate;
 
     // Automatic documentation
     std::string                        gDocLang;
@@ -386,7 +468,7 @@ struct global {
     // Error handling
     int         gErrorCount;
     std::string gErrorMessage;
-    Tabber      TABBER;
+    Tabber& TABBER = sigs::g.TABBER;
 
     // ------------
     // boxppShared
@@ -394,7 +476,7 @@ struct global {
     // Tree is used to identify the same nodes during Box tree traversal,
     // but gBoxCounter is then used to generate unique IDs
 
-    std::map<Tree, std::pair<int, std::string>> gBoxTable;
+    std::map<Tree, std::pair<int, std::string>, treeorder> gBoxTable;
     int                                         gBoxCounter;
     // To keep the box tree traversing trace
     std::vector<std::string> gBoxTrace;
@@ -404,15 +486,13 @@ struct global {
     // ------------
     // Tree is used to identify the same nodes during Signal tree traversal,
     // but gSignalCounter is then used to generate unique IDs
-    std::map<Tree, std::pair<int, std::string>> gSignalTable;
-    int                                         gSignalCounter;
+    std::map<Tree, std::pair<int, std::string>, treeorder>& gSignalTable = sigs::g.gSignalTable;
+    int& gSignalCounter = sigs::g.gSignalCounter;
     // To keep the signal tree traversing trace
-    std::vector<std::string> gSignalTrace;
+    std::vector<std::string>& gSignalTrace = sigs::g.gSignalTrace;
 
     // Typing
-    int gCountInferences;
-    int gCountMaximal;
-    int gAllocationCount;  // Internal signal types counter
+    int& gAllocationCount = sigs::g.gAllocationCount;  // Internal signal types counter
 
     // Compiler statistics for performance analysis (FIR backend only)
 #ifdef FIR_BUILD
@@ -425,7 +505,7 @@ struct global {
     // Used in eval
     int gBoxSlotNumber;  // counter for unique slot number
 
-    bool gCausality;  // FIXME: global used as a parameter of typeAnnotation when true trigs
+    bool& gCausality = sigs::g.gCausality;  // FIXME: global used as a parameter of typeAnnotation when true trigs
                       // causality errors (negative delay)
     int gSTEP;        // counter for unique compilation step number
 
@@ -435,44 +515,53 @@ struct global {
     Tree DEFLINEPROP;
     Tree USELINEPROP;
     Tree SIMPLIFIED;
+    // Cross-call memo of simplify (a pure-function cache: original -> simplified).
+    // Lives and dies with gGlobal, so one compilation never sees another's trees.
+    std::unordered_map<Tree, Tree> gSimplifiedMemo;
+    // The normal forms computed by the current compilation (simplifyToNormalForm), emptied
+    // by reset() : a compilation never reuses the normal form, its options and its
+    // certificates, of another one in the same context.
+    std::unordered_map<Tree, Tree> gNormalForms;
     Tree DOCTABLES;
     Tree NULLENV;
     Tree COLORPROPERTY;
-    Tree ORDERPROP;
-    Tree RECURSIVNESS;
-    Tree NULLTYPEENV;
-    Tree RECDEF;
-    Tree DEBRUIJN2SYM;
-    Tree NORMALFORM;
+    Tree& RECURSIVNESS = sigs::g.RECURSIVNESS;
     Tree DEFNAMEPROPERTY;
     Tree NICKNAMEPROPERTY;
     Tree BCOMPLEXITY;  // Node used for memoization purposes
     Tree LETRECBODY;
-    Node PROPAGATEPROPERTY;
-
     // Extended math
-    xtended* gAbsPrim;
-    xtended* gAcosPrim;
-    xtended* gTanPrim;
-    xtended* gSqrtPrim;
-    xtended* gSinPrim;
-    xtended* gRintPrim;
+    xtended*& gAbsPrim = sigs::g.gAbsPrim;
+    xtended*& gAcosPrim = sigs::g.gAcosPrim;
+    xtended*& gTanPrim = sigs::g.gTanPrim;
+    xtended*& gSqrtPrim = sigs::g.gSqrtPrim;
+    xtended*& gSinPrim = sigs::g.gSinPrim;
+    xtended*& gRintPrim = sigs::g.gRintPrim;
     xtended* gRoundPrim;
-    xtended* gRemainderPrim;
-    xtended* gPowPrim;
-    xtended* gMinPrim;
-    xtended* gMaxPrim;
-    xtended* gLogPrim;
-    xtended* gLog10Prim;
-    xtended* gFmodPrim;
-    xtended* gFloorPrim;
-    xtended* gExpPrim;
-    xtended* gExp10Prim;
-    xtended* gCosPrim;
-    xtended* gCeilPrim;
-    xtended* gAtanPrim;
-    xtended* gAtan2Prim;
-    xtended* gAsinPrim;
+    xtended*& gRemainderPrim = sigs::g.gRemainderPrim;
+    xtended*& gPowPrim = sigs::g.gPowPrim;
+    xtended*& gMinPrim = sigs::g.gMinPrim;
+    xtended*& gMaxPrim = sigs::g.gMaxPrim;
+    xtended*& gLogPrim = sigs::g.gLogPrim;
+    xtended*& gLog10Prim = sigs::g.gLog10Prim;
+    xtended*& gFmodPrim = sigs::g.gFmodPrim;
+    xtended*& gFloorPrim = sigs::g.gFloorPrim;
+    xtended*& gFloorApproxPrim = sigs::g.gFloorApproxPrim;
+    xtended*& gExpPrim = sigs::g.gExpPrim;
+    xtended*& gExp10Prim = sigs::g.gExp10Prim;
+    xtended*& gCosPrim = sigs::g.gCosPrim;
+    xtended*& gCeilPrim = sigs::g.gCeilPrim;
+    xtended*& gCeilApproxPrim = sigs::g.gCeilApproxPrim;
+    xtended*& gAtanPrim = sigs::g.gAtanPrim;
+    xtended*& gAtan2Prim = sigs::g.gAtan2Prim;
+    xtended*& gAsinPrim = sigs::g.gAsinPrim;
+    // The hyperbolic functions : no word of the language names them
+    xtended* gSinhPrim;
+    xtended* gCoshPrim;
+    xtended* gTanhPrim;
+    xtended* gAsinhPrim;
+    xtended* gAcoshPrim;
+    xtended* gAtanhPrim;
 
     // Signals
     Sym BOXIDENT;
@@ -540,17 +629,25 @@ struct global {
 
     property<bool>* gPureRoutingProperty;
     property<Tree>* gSymbolicBoxProperty;
+    property2<Tree>* gEvalMemo;
+    property2<Tree>* gPMMemo;
+    property2<Tree>* gApplyMemo;
 
-    Node EVALPROPERTY;
-    Node PMPROPERTYNODE;
+    // Node has no default constructor (a node IS its content, see tlib/node.hh), and these
+    // two cannot be interned in the member init list either : global::global() calls
+    // tlib::init(), which resets the symbol table, only in its BODY. So hold a placeholder
+    // until the real symbols are interned right after that call.
+    Node EVALPROPERTY{0};
+    Node PMPROPERTYNODE{0};
 
     property<Tree>* gSimplifiedBoxProperty;
 
     // The property used to memoize the results
-    property<Tree>* gSymListProp;
+    property<Tree>*& gSymListProp = sigs::g.gSymListProp;
 
     // Memoized type contruction
-    property<AudioType*>* gMemoizedTypes;
+    std::unordered_map<SimpleTypeKey, AudioType*, SimpleTypeKeyHash>& gMemoizedTypes =
+        sigs::g.gMemoizedTypes;
 
     // Symbols
     Sym UIFOLDER;
@@ -558,64 +655,55 @@ struct global {
     Sym PATHROOT;
     Sym PATHPARENT;
     Sym PATHCURRENT;
-    Sym FFUN;
-    Sym SIGINPUT;
-    Sym SIGOUTPUT;
-    Sym SIGDELAY1;
-    Sym SIGDELAY;
-    Sym SIGPREFIX;
-    Sym SIGRDTBL;
-    Sym SIGWRTBL;
-    Sym SIGGEN;
-    Sym SIGDOCONSTANTTBL;
-    Sym SIGDOCWRITETBL;
-    Sym SIGDOCACCESSTBL;
-    Sym SIGSELECT2;
-    Sym SIGASSERTBOUNDS;
-    Sym SIGHIGHEST;
-    Sym SIGLOWEST;
-    Sym SIGBINOP;
-    Sym SIGFFUN;
-    Sym SIGFCONST;
-    Sym SIGFVAR;
-    Sym SIGPROJ;
-    Sym SIGINTCAST;
-    Sym SIGBITCAST;
-    Sym SIGFLOATCAST;
-    Sym SIGBUTTON;
-    Sym SIGCHECKBOX;
-    Sym SIGWAVEFORM;
-    Sym SIGHSLIDER;
-    Sym SIGVSLIDER;
-    Sym SIGNUMENTRY;
-    Sym SIGHBARGRAPH;
-    Sym SIGVBARGRAPH;
-    Sym SIGATTACH;
-    Sym SIGENABLE;
-    Sym SIGCONTROL;
-    Sym SIGSOUNDFILE;
-    Sym SIGSOUNDFILELENGTH;
-    Sym SIGSOUNDFILERATE;
-    Sym SIGSOUNDFILEBUFFER;
-    Sym SIGREGISTER;  // for FPGA Retiming
-    Sym SIGTUPLE;
-    Sym SIGTUPLEACCESS;
+    Sym& FFUN = sigs::g.FFUN;
+    Sym& SIGINPUT = sigs::g.SIGINPUT;
+    Sym& SIGOUTPUT = sigs::g.SIGOUTPUT;
+    Sym& SIGDELAY1 = sigs::g.SIGDELAY1;
+    Sym& SIGDELAY = sigs::g.SIGDELAY;
+    Sym& SIGPREFIX = sigs::g.SIGPREFIX;
+    Sym& SIGRDTBL = sigs::g.SIGRDTBL;
+    Sym& SIGWRTBL = sigs::g.SIGWRTBL;
+    Sym& SIGGEN = sigs::g.SIGGEN;
+    Sym& SIGDOCONSTANTTBL = sigs::g.SIGDOCONSTANTTBL;
+    Sym& SIGDOCWRITETBL = sigs::g.SIGDOCWRITETBL;
+    Sym& SIGDOCACCESSTBL = sigs::g.SIGDOCACCESSTBL;
+    Sym& SIGSELECT2 = sigs::g.SIGSELECT2;
+    Sym& SIGASSERTBOUNDS = sigs::g.SIGASSERTBOUNDS;
+    Sym& SIGHIGHEST = sigs::g.SIGHIGHEST;
+    Sym& SIGLOWEST = sigs::g.SIGLOWEST;
+    Sym& SIGBINOP = sigs::g.SIGBINOP;
+    Sym& SIGFFUN = sigs::g.SIGFFUN;
+    Sym& SIGFCONST = sigs::g.SIGFCONST;
+    Sym& SIGFVAR = sigs::g.SIGFVAR;
+    // SIGPROJ removed : projection is now a tlib primitive (proj/isProj).
+    Sym& SIGINTCAST = sigs::g.SIGINTCAST;
+    Sym& SIGBITCAST = sigs::g.SIGBITCAST;
+    Sym& SIGFLOATCAST = sigs::g.SIGFLOATCAST;
+    Sym& SIGBUTTON = sigs::g.SIGBUTTON;
+    Sym& SIGCHECKBOX = sigs::g.SIGCHECKBOX;
+    Sym& SIGWAVEFORM = sigs::g.SIGWAVEFORM;
+    Sym& SIGHSLIDER = sigs::g.SIGHSLIDER;
+    Sym& SIGVSLIDER = sigs::g.SIGVSLIDER;
+    Sym& SIGNUMENTRY = sigs::g.SIGNUMENTRY;
+    Sym& SIGHBARGRAPH = sigs::g.SIGHBARGRAPH;
+    Sym& SIGVBARGRAPH = sigs::g.SIGVBARGRAPH;
+    Sym& SIGATTACH = sigs::g.SIGATTACH;
+    Sym& SIGENABLE = sigs::g.SIGENABLE;
+    Sym& SIGCONTROL = sigs::g.SIGCONTROL;
+    Sym& SIGSOUNDFILE = sigs::g.SIGSOUNDFILE;
+    Sym& SIGSOUNDFILELENGTH = sigs::g.SIGSOUNDFILELENGTH;
+    Sym& SIGSOUNDFILERATE = sigs::g.SIGSOUNDFILERATE;
+    Sym& SIGSOUNDFILEBUFFER = sigs::g.SIGSOUNDFILEBUFFER;
+    Sym& SIGREGISTER = sigs::g.SIGREGISTER;  // for FPGA Retiming
 
     // Types
-    Sym SIMPLETYPE;
-    Sym TABLETYPE;
-    Sym TUPLETTYPE;
 
     // The map of types and associated Structured types
     std::map<Typed::VarType, DeclareStructTypeInst*> gExternalStructTypes;
 
     // Essential predefined types
-    Type TINPUT;
-    Type TGUI;
 
     // Trying to accelerate type convergence
-    Type TREC;  // kVect ou kScal ?
-    Type TRECMAX;
 
     // Predefined symbols CONS and NIL
     Sym  CONS;
@@ -623,14 +711,6 @@ struct global {
     Tree nil;
 
     Sym PROCESS;
-
-    Sym DEBRUIJN;
-    Sym DEBRUIJNREF;
-    Sym SUBSTITUTE;
-
-    Sym SYMREC;
-    Sym SYMRECREF;
-    Sym SYMLIFTN;
 
     // Evaluation overflow
     loopDetector          gLoopDetector;
@@ -651,14 +731,14 @@ struct global {
     std::map<std::string, int> gIDCounters;
 
     // Internal state during drawing
-    Occur*                      gOccurrences;
     bool                        gFoldingFlag;     // true with complex block-diagrams
+    Occur*                      gOccurrences;     // parent counts of the drawn diagram (-svg folding)
     std::stack<Tree>            gPendingExp;      // Expressions that need to be drawn
-    std::set<Tree>              gDrawnExp;        // Expressions drawn or scheduled so far
+    std::set<Tree, treeorder>              gDrawnExp;        // Expressions drawn or scheduled so far
     const char*                 gDevSuffix;       // .svg or .ps used to choose output device
     std::string                 gSchemaFileName;  // name of schema file beeing generated
     Tree                        gInverter[6];
-    std::map<Tree, std::string> gBackLink;  // link to enclosing file for sub schema
+    std::map<Tree, std::string, treeorder> gBackLink;  // link to enclosing file for sub schema
 
     // FIR
     std::map<Typed::VarType, BasicTyped*>
@@ -671,7 +751,7 @@ struct global {
         gTablesSize;  // Global tables size in bytes: class name, <table name, size>
 
     // Colorize
-    std::map<Tree, int> gColorMap;
+    std::map<Tree, int, treeorder> gColorMap;
     int                 gNextFreeColor;
 
     // To keep current local
@@ -706,12 +786,16 @@ struct global {
     TableSizeVisitor* gTableSizeVisitor;
 #endif
 
-#ifdef JAX_BUILD
-    JAXInstVisitor* gJAXVisitor;
+#ifdef NNX_BUILD
+    NNXInstVisitor* gNNXVisitor;
 #endif
 
 #ifdef ASSEMBLYSCRIPT_BUILD
     AssemblyScriptInstVisitor* gAssemblyScriptVisitor;
+#endif
+
+#ifdef LINEN_BUILD
+    LinenInstVisitor* gLinenVisitor;
 #endif
 
 #ifdef TEMPLATE_BUILD
@@ -736,11 +820,6 @@ struct global {
     std::string gInjectFile;
 
     int gTimeout;  // Time out to abort compiler (in seconds)
-
-    // Garbage collection
-    static std::list<Garbageable*> gRawObjectTable;
-    static std::list<Garbageable*> gArrayObjectTable;
-    static bool                    gHeapCleanup;
 
     ZoneArray* gIntZone;   // array of 'int32' intermediate zone values
     ZoneArray* gRealZone;  // array of 'real' intermediate zone values
@@ -803,6 +882,37 @@ struct global {
     void        printCompilationOptions(std::stringstream& dst, bool backend = true);
     std::string printCompilationOptions1();
 
+    // The options that only some backends apply, or only under some other options. The matrix
+    // kScopedOptions (global.cpp) gives, for each one, the backends that apply it and what each
+    // generator needs besides. A generator applies such an option only when optionApplies says
+    // so, and printCompilationOptions names it only then : compile_options lists the options
+    // that shape the code, not those asked and ignored by this backend.
+    enum class ScopedOption {
+        kCallMemo,       // -mc
+        kInlineMath,     // -im
+        kSettledRegime,  // -st
+        kGuardedTemps,   // -gt
+        kFamilies,       // -fam, -fam-split
+        kLazySelect,     // -lazyselect
+        kSelectN,        // -selectn
+        kIIRTransposed,  // -iirt
+        kLoopSplit,      // -ls and its parameters
+        kStaging,        // -stage
+        kTemps,          // -temp
+        kReassoc,        // -reassoc
+        kRingPreload,    // -rp
+        kGateEquiv,      // -gatequiv
+        kMinDelay,       // -mindelay
+        kLowerSums,      // -lsum
+        kMatrixRows,     // -mxr
+        kFPGAMemThresh,  // -fpga-mem-th
+        kCount
+    };
+    // Whether this compilation applies the option : on, in a backend that applies it, under the
+    // other options its generator needs ; the generators and compile_options both ask it
+    // (global.cpp, which documents the answer and its contract)
+    bool optionApplies(ScopedOption option) const;
+
     void initTypeSizeMap();
 
     int audioSampleSize();
@@ -846,6 +956,7 @@ extern global* gGlobal;
 // Threaded calls API
 typedef void* (*threaded_fun)(void* arg);
 void callFun(threaded_fun fun, void* arg);
+void callFunWithStackSize(threaded_fun fun, void* arg, size_t stack_size);
 
 // Used to pass parameters and possibly return a result
 struct CallContext {

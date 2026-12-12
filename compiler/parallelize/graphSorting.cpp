@@ -21,11 +21,12 @@
 
 #include <set>
 
+#include "exception.hh"
 #include "graphSorting.hh"
 
 using namespace std;
 
-#ifdef WIN32
+#ifdef _WIN32
 #pragma warning(disable : 4800)
 #endif
 

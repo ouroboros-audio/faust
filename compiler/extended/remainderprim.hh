@@ -24,38 +24,17 @@
 #include "Text.hh"
 #include "compatibility.hh"
 #include "floats.hh"
-#include "xtended.hh"
+#include "xtendedCodegen.hh"
+#include "global.hh"
 
-class RemainderPrim : public xtended {
+class RemainderPrim : public xtendedCodegen {
    public:
-    RemainderPrim() : xtended("remainder") {}
+    RemainderPrim() : xtendedCodegen("remainder") {}
 
     virtual unsigned int arity() override { return 2; }
 
     virtual bool needCache() override { return true; }
 
-    virtual ::Type inferSigType(ConstTypes args) override
-    {
-        faustassert(args.size() == arity());
-
-        interval i = args[0]->getInterval();
-        interval j = args[1]->getInterval();
-        if (j.isValid() && gGlobal->gMathExceptions && j.hasZero()) {
-            std::stringstream error;
-            error << "WARNING : potential division by zero in remainder(" << i << ", " << j << ")"
-                  << std::endl;
-            gWarningMessages.push_back(error.str());
-        }
-
-        return castInterval(floatCast(args[0] | args[1]),
-                            gAlgebra.Remainder(i));  // temporary rule !!!
-    }
-
-    virtual int inferSigOrder(const std::vector<int>& args) override
-    {
-        faustassert(args.size() == arity());
-        return std::max(args[0], args[1]);
-    }
 
     virtual Tree computeSigOutput(const std::vector<Tree>& args) override
     {
@@ -69,14 +48,10 @@ class RemainderPrim : public xtended {
         } else if (isNum(args[0], n) && isNum(args[1], m)) {
             return tree(remainder(double(n), double(m)));
         } else {
-            if (gGlobal->gMathApprox) {
-                // res = x - (y * T(int(0.5f + x / y)));
-                return sigSub(args[0], sigBinOp(kMul, args[1],
-                                                sigFloatCast(sigIntCast(sigAdd(
-                                                    sigReal(0.5), sigDiv(args[0], args[1]))))));
-            } else {
-                return tree(symbol(), args[0], args[1]);
-            }
+            // remainder stays a node under -mapp too : the normal form and the analysis read
+            // it as remainder, and the computing form writes its approximation outside the cone
+            // of the decisions only (computeForm.cpp, approxRemainder)
+            return tree(symbol(), args[0], args[1]);
         }
     }
 
@@ -105,13 +80,6 @@ class RemainderPrim : public xtended {
         faustassert(types.size() == arity());
 
         return subst("$0\\pmod{$1}", args[0], args[1]);  // Same as fmodprim.cpp.
-    }
-
-    Tree diff(const std::vector<Tree>& args) override
-    {
-        // remainder(f, g) = f - g * round(f / g)
-        // (remainder(f, g))' = f' - g' * round(f / g), cos(pi * f / g) != 0
-        return sigSub(args[2], sigMul(args[3], sigRint(sigDiv(args[0], args[1]))));
     }
 
     double compute(const std::vector<Node>& args) override

@@ -1,3 +1,27 @@
+/************************************************************************
+ FAUST Architecture File
+ Copyright (C) 2016-2026 GRAME, Centre National de Creation Musicale
+ ---------------------------------------------------------------------
+ This program is free software; you can redistribute it and/or modify
+ it under the terms of the GNU Lesser General Public License as published by
+ the Free Software Foundation; either version 2.1 of the License, or
+ (at your option) any later version.
+
+ This program is distributed in the hope that it will be useful,
+ but WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ GNU Lesser General Public License for more details.
+
+ You should have received a copy of the GNU Lesser General Public License
+ along with this program; if not, write to the Free Software
+ Foundation, Inc., 675 Mass Ave, Cambridge, MA 02139, USA.
+
+ EXCEPTION : As a special exception, you may create a larger work
+ that contains this FAUST architecture section and distribute
+ that work under terms of your choice, so long as this FAUST
+ architecture section is not modified.
+ ************************************************************************/
+
 #include <string>
 #include <map>
 #include <iostream>
@@ -58,17 +82,18 @@ struct TestMemoryReader : public MemoryReader {
         soundfile->fSR[part] = SOUND_SR;
         soundfile->fOffset[part] = offset;
         
-        // Audio frames have to be written for each chan
+        // Audio frames have to be written for each chan: each channel has its own phase, so that
+        // reading a soundfile with more channels than it has shows the 'chan % fChannels' wrap
        if (soundfile->fIsDouble) {
             for (int sample = 0; sample < SOUND_LENGTH; sample++) {
                 for (int chan = 0; chan < SOUND_CHAN; chan++) {
-                    static_cast<double**>(soundfile->fBuffers)[chan][offset + sample] = std::sin(part + (2 * M_PI * double(sample)/SOUND_LENGTH));
+                    static_cast<double**>(soundfile->fBuffers)[chan][offset + sample] = std::sin(part + chan + (2 * M_PI * double(sample)/SOUND_LENGTH));
                 }
             }
         } else {
             for (int sample = 0; sample < SOUND_LENGTH; sample++) {
                 for (int chan = 0; chan < SOUND_CHAN; chan++) {
-                    static_cast<float**>(soundfile->fBuffers)[chan][offset + sample] = std::sin(part + (2 * M_PI * float(sample)/SOUND_LENGTH));
+                    static_cast<float**>(soundfile->fBuffers)[chan][offset + sample] = std::sin(part + chan + (2 * M_PI * float(sample)/SOUND_LENGTH));
                 }
             }
         }

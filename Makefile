@@ -1,4 +1,4 @@
-version := 2.85.8
+version := 2.96.1
 
 system	?= $(shell uname -s)
 
@@ -89,6 +89,7 @@ world : all
 
 benchmark : developer
 	$(MAKE) -C tools/benchmark all
+	$(MAKE) -C tools/faustprobe all LIBFAUST=$(CURDIR)/$(LIBLOCATION)/libfaustwithllvm.a INCDIR=$(CURDIR)/architecture
 
 remote : developer
 	$(MAKE) -C embedded/faustremote/RemoteServer all
@@ -101,16 +102,20 @@ debug :
 ioslib :
 	$(MAKE) -C $(BUILDLOCATION) ioslib
 
+WASM_TOOL_PATH := $(CURDIR)/tools/wasm
+WASM_EMCC := $(shell command -v emcc)
+WASM_ENV = PATH="$(WASM_TOOL_PATH):$$PATH" FAUST_REAL_EMCC="$(WASM_EMCC)"
+
 wasm :
-	$(MAKE) -C $(BUILDLOCATION) wasmlib
-	$(MAKE) -C $(BUILDLOCATION) cmake WORKLET=on
-	$(MAKE) -C $(BUILDLOCATION) wasmglue
+	$(WASM_ENV) $(MAKE) -C $(BUILDLOCATION) wasmlib
+	$(WASM_ENV) $(MAKE) -C $(BUILDLOCATION) cmake WORKLET=on
+	$(WASM_ENV) $(MAKE) -C $(BUILDLOCATION) wasmglue
 	# Hack : be sure to use LIB_NAME define in build/wasmglue/CMakeLists.txt
 	echo "export default FaustModule;" >> $(BUILDLOCATION)/lib/libfaust-worklet-glue.js
 	# Fix for EMCC codegen bug
 	echo "var tempDouble, tempI64;" >> $(BUILDLOCATION)/lib/libfaust-worklet-glue.js
-	$(MAKE) -C $(BUILDLOCATION) cmake WORKLET=off
-	$(MAKE) -C $(BUILDLOCATION) wasmglue
+	$(WASM_ENV) $(MAKE) -C $(BUILDLOCATION) cmake WORKLET=off
+	$(WASM_ENV) $(MAKE) -C $(BUILDLOCATION) wasmglue
 
 sound2faust :
 	$(MAKE) -C tools/sound2faust
@@ -133,7 +138,7 @@ help :
 	@echo "Other targets"
 	@echo " 'debug'         : similar to 'all' target but with debug info. Output is in $(BUILDLOCATION)/$(DEBUGFOLDER)"
 	@echo " 'wasm'          : builds the Faust WebAssembly libraries"
-	@echo " 'benchmark'     : builds the benchmark tools (see tools/benchmark)"
+	@echo " 'benchmark'     : builds the benchmark tools (see tools/benchmark) and faustprobe"
 	@echo " 'remote'        : builds the libfaustremote.a library and the Faust RemoteServer"
 	@echo " 'sound2faust'   : builds the sound2faust utilities (requires libsndfile)"
 	@echo " 'parser'        : generates the parser from the lex and yacc files"
@@ -152,7 +157,7 @@ help :
 	@echo " 'doc'              : generate the documentation using doxygen"
 	@echo " 'doclib'           : generate the documentation of the Faust libraries"
 	@echo " 'updatesubmodules' : update the libraries submodule"
-	@echo " 'devinstall'       : install the benchmark tools"
+	@echo " 'devinstall'       : install the benchmark tools and faustprobe"
 	@echo " 'uninstall'        : undo what install did"
 	@echo " 'dist'             : make a Faust distribution as a .zip file"
 	@echo " 'log'              : make a changelog file"
@@ -178,6 +183,7 @@ clean :
 	$(MAKE) -C embedded/faustremote clean
 	$(MAKE) -C tools/sound2faust clean
 	$(MAKE) -C tools/benchmark clean
+	$(MAKE) -C tools/faustprobe clean
 
 distclean :
 	rm -rf build/faustdir
@@ -209,11 +215,13 @@ install :
 
 uninstall :
 	make -C $(BUILDLOCATION) uninstall
+	$(MAKE) -C tools/faustprobe uninstall
 
 
 # install benchmark tools
 devinstall:
 	$(MAKE) -C tools/benchmark install
+	$(MAKE) -C tools/faustprobe install
 
 # make a Faust distribution tarball
 dist = faust-$(version)

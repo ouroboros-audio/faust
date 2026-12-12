@@ -1,4 +1,4 @@
-/* Copyright 2023 Yann ORLAREY
+/* Copyright 2020-2026 Yann Orlarey, Agathe Herrou, Stéphane Letz
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -24,20 +24,13 @@ namespace itv {
 //------------------------------------------------------------------------------------------
 // Interval Mem
 // interval Mem(const interval& x);
-// void testMem();
 
-interval interval_algebra::Mem(const interval& x)
+interval interval_algebra::numericMem(const interval& x) const
 {
     if (x.isEmpty()) {
         return empty();
     }
     interval z = reunion(x, interval{0});
     return {z.lo(), z.hi(), x.lsb()};
-}
-
-void interval_algebra::testMem()
-{
-    check("test algebra Mem", Mem(interval(5)), interval(0, 5));
-    check("test algebra Mem", Mem(interval(-1, 1)), interval(-1, 1));
 }
 }  // namespace itv

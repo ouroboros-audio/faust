@@ -26,8 +26,10 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <set>
 #include <stack>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #ifndef FAUSTFLOAT
@@ -46,6 +48,23 @@
 #include "sigIdentity.hh"
 #include "signalVisitor.hh"
 #include "sigtyperules.hh"
+#include "exception.hh"
+
+/**
+ * @brief The foreign functions the renderer computes : the functions of the C math library that
+ * the Faust libraries declare (maths.lib : tanh, erf, hypot, ldexp...), each called by the C name
+ * the compiled code calls for the current precision (tanhf with -single, tanh with -double,
+ * tanhl with -quad). Other foreign functions, variables and constants cannot be rendered.
+ */
+bool isRenderedFFun(Tree ff);
+
+/**
+ * @brief Computes a foreign function accepted by isRenderedFFun.
+ * @param ff the foreign function
+ * @param args its arguments, already converted to the declared argument types
+ * @return its result, to be converted to the declared result type
+ */
+double computeRenderedFFun(Tree ff, const std::vector<double>& args);
 
 /**
  * @brief Class to interpret and render signals sample-by-sample.
@@ -75,7 +94,7 @@ struct SignalRenderer : public SignalVisitor {
     {
         Type     ty = getCertifiedSigType(sig);
         interval it = ty->getInterval();
-        return (it.hi() == 0.0);
+        return (it.hi() == 0.0) && !it.hiMoves();
     }
 
     /**
@@ -484,7 +503,7 @@ struct SignalRenderer : public SignalVisitor {
      */
     Node computeSample(Tree exp)
     {
-        fVisited.clear();  // Clear visited for each top-level signal evaluation per sample
+        startSample();
         self(exp);
         Node res = popRes();
         // Increment the delay lines and waveforms shared index
@@ -541,17 +560,40 @@ struct SignalRenderer : public SignalVisitor {
     }
 
     std::stack<Node>                fValueStack;     // Interpreter stack of values
-    std::map<Tree, DelayLine<int>>  fIntDelays;      // Delay lines for integer signals
-    std::map<Tree, DelayLine<REAL>> fRealDelays;     // Delay lines for REAL signals
-    std::map<Tree, TableData<int>>  fIntTables;      // Table for integer signals
-    std::map<Tree, TableData<REAL>> fRealTables;     // Table for REAL signals
-    std::map<Tree, inputControl>    fInputControls;  // Inputs controls (sliders, nentries, buttons)
-    std::map<Tree, outputControl>   fOutputControls;  // Output controls (bargraphs)
+    std::map<Tree, DelayLine<int>, treeorder>  fIntDelays;      // Delay lines for integer signals
+    std::map<Tree, DelayLine<REAL>, treeorder> fRealDelays;     // Delay lines for REAL signals
+    std::map<Tree, TableData<int>, treeorder>  fIntTables;      // Table for integer signals
+    std::map<Tree, TableData<REAL>, treeorder> fRealTables;     // Table for REAL signals
+    std::map<Tree, inputControl, treeorder>    fInputControls;  // Inputs controls (sliders, nentries, buttons)
+    std::map<Tree, outputControl, treeorder>   fOutputControls;  // Output controls (bargraphs)
     int                             fNumInputs  = 0;
     int                             fNumOutputs = 0;
     int                             fSampleRate = -1;
     int                             fSample     = 0;  // Current sample in a buffer
     int                             fIOTA       = 0;  // Used as index counter for all delay lines
+
+    // Per-sample memoization: the value of each signal is computed once per sample. While a
+    // recursive projection is being computed (fInProgress), reading it gives the previous
+    // content of its delay line, a stale value : the values computed from such reads
+    // (counted in fStaleReads, by projection in fStaleBy) are not memoized. A projection
+    // itself is memoized once computed, and its own stale reads stop counting.
+    std::unordered_map<Tree, Node> fSampleCache;
+    std::set<Tree>                 fInProgress;
+    std::map<Tree, int>            fStaleBy;
+    int                            fStaleReads = 0;
+
+    // The last value of each control(x, c) signal, kept while c is zero
+    std::unordered_map<Tree, Node> fControlHold;
+
+    void startSample()
+    {
+        fVisited.clear();  // Clear visited for each top-level signal evaluation per sample
+        fSampleCache.clear();
+    }
+
+    // A REAL result rounded to the precision of REAL (float with -single), as the compiled
+    // code computes it, instead of the double precision of Node.
+    static Node realValue(double v) { return Node(double(REAL(v))); }
     FAUSTFLOAT**                    fInputs     = nullptr;  // Set at each call of 'compute'
     Tree                            fOutputSig;             // The output tree to be rendered
 
@@ -563,6 +605,7 @@ struct SignalRenderer : public SignalVisitor {
         for (auto& it : fRealDelays) {
             it.second.reset();
         }
+        fControlHold.clear();
         fIOTA = 0;
     }
 
@@ -581,6 +624,7 @@ struct SignalRenderer : public SignalVisitor {
     void pushRes(Node val) { fValueStack.push(val); }
 
     virtual void visit(Tree t) override;
+    void         visitNode(Tree t);  // the evaluation proper, memoized by visit
 };
 
 /**
@@ -785,8 +829,8 @@ struct signal_dsp_aux : public signal_dsp {
  *
  * The `signal_dsp_factory` encapsulates the output signal tree and any associated
  * compile options needed to create DSP instances. It performs validation of the
- * signal graph to ensure that no unsupported features (e.g., foreign functions or variables)
- * are used in interpreted mode.
+ * signal graph to ensure that no unsupported features (e.g., foreign functions outside the C
+ * math library, or variables) are used in interpreted mode.
  *
  * Responsibilities:
  * - Validates that the signal tree can be interpreted safely.
@@ -806,14 +850,14 @@ struct signal_dsp_factory : public dsp_factory {
      * @brief Internal class to check for unsupported features in interpreted mode.
      *
      * Traverses the signal tree and throws exceptions if unsupported constructs
-     * (e.g., foreign functions or variables) are detected.
+     * (e.g., foreign functions other than those of isRenderedFFun, or variables) are detected.
      */
     struct SignalChecker : public SignalVisitor {
         void visit(Tree sig) override
         {
             Tree ff, largs, name, type, file;
 
-            if (isSigFFun(sig, ff, largs)) {
+            if (isSigFFun(sig, ff, largs) && !isRenderedFFun(ff)) {
                 std::stringstream error;
                 error << "ERROR : accessing foreign function  '" << ffname(ff) << "'"
                       << " is not allowed in this compilation mode" << std::endl;

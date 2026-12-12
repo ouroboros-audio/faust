@@ -19,20 +19,30 @@
  ************************************************************************
  ************************************************************************/
 
+#include <algorithm>
 #include <string>
 
+#include "mixForm.hh"
+#include "aterm.hh"
 #include "Text.hh"
+#include "dsp_aux.hh"
 #include "fir_to_fir.hh"
 #include "floats.hh"
 #include "instructions.hh"
 #include "instructions_compiler.hh"
+#include "exactWeights.hh"
+#include "sumLanes.hh"
+#include "decisionCone.hh"
+#include "shareSums.hh"
 #include "instructions_compiler1.hh"
 #include "instructions_compiler_jax.hh"
 #include "interpreter_code_container.hh"
+#include "nnx_base_instructions.hh"
 #include "normalform.hh"
 #include "prim2.hh"
 #include "recursivness.hh"
 #include "sharing.hh"
+#include "sigNewConstantPropagation.hh"
 #include "sigPromotion.hh"
 #include "sigRetiming.hh"
 #include "sigToGraph.hh"
@@ -40,12 +50,19 @@
 #include "signalFIRCompiler.hh"
 #include "signalVisitor.hh"
 #include "sigprint.hh"
+#include "compile.hh"
+#include "irmErrorForm.hh"
+#include "irm_weight.hh"
+#include "bpf_table.hh"
 #include "sigtyperules.hh"
+#include "computeForm.hh"
+#include "computeSignals.hh"
 #include "timing.hh"
-#include "xtended.hh"
+#include "xtendedCodegen.hh"
 
 #include "c_instructions.hh"
 #include "cpp_instructions.hh"
+#include "global.hh"
 
 using namespace std;
 
@@ -89,7 +106,8 @@ InstructionsCompiler::InstructionsCompiler(CodeContainer* container)
 Tree InstructionsCompiler::prepare(Tree LS)
 {
     startTiming("prepare");
-    Tree L1 = simplifyToNormalForm(LS);
+    Tree L0 = simplifyToNormalForm(LS);
+    Tree L1 = L0;
 
     /*
      Possibly cast bool binary operations (comparison operations) to int.
@@ -101,34 +119,25 @@ Tree InstructionsCompiler::prepare(Tree LS)
         L1 = signalBool2IntPromote(L1);
     }
 
+    // -norm prints the certified program, typed below ; a program refused before is
+    // printed in its normal form
     if (gGlobal->gDumpNorm == 0) {
-        cout << ppsig(L1) << endl;
-        throw faustexception("Dump normal form finished...\n");
-    } else if (gGlobal->gDumpNorm == 1) {
-        ppsigShared(L1, cout, false);
-        throw faustexception("Dump shared normal form finished...\n");
-    } else if (gGlobal->gDumpNorm == 2) {
-        // Print signal tree type
-        SignalTypePrinter types(L1);
-        std::cout << types.print();
-        throw faustexception("Dump signal type finished...\n");
-    } else if (gGlobal->gDumpNorm == 3) {
-        /*
-        SignalFIRCompiler fir_compiler(fContainer->inputs(), fContainer->outputs(), L1);
-        // dump2FIR(fir_compiler.genFIRModule());
-        ModuleInst* fir_module = fir_compiler.genFIRModule();
-
-        std::stringstream stream;
-        CPPInstVisitor    visitor(&stream, fir_module->getName());
-        // CInstVisitor    visitor(&stream, fir_module->getName());
-        fir_module->accept(&visitor);
-        std::cout << stream.str();
-        throw faustexception("Dump FIR compiler finished...\n");
-        */
+        try {
+            typeAnnotation(L1, true);
+        } catch (faustexception&) {
+            dumpEquations(L1);
+        }
     }
 
-    // No more table privatisation
-    Tree L2 = L1;
+    // The interval constant propagation, as in the ocpp compiler : a signal whose
+    // interval is a single value becomes that value (0*x with x bounded, cos(0*x)).
+    // The normal form leaves typed : only the delay causality is left to check.
+    if (L1 == L0 && !gGlobal->gLocalCausalityCheck) {
+        typeCheckDelayCausality(L1);
+    } else {
+        typeAnnotation(L1, true);
+    }
+    Tree L2 = newConstantPropagation(L1);
 
     startTiming("conditionAnnotation");
     conditionAnnotation(L2);
@@ -138,9 +147,29 @@ Tree InstructionsCompiler::prepare(Tree LS)
     recursivnessAnnotation(L2);  // Annotate L2 with recursivness information
     endTiming("recursivnessAnnotation");
 
+    if (gGlobal->gDumpNorm == 0) {
+        dumpEquations(L2);  // -norm : the program the certified typing bounds
+    }
     startTiming("L2 typeAnnotation");
     typeAnnotation(L2, true);  // Annotate L2 with type information and check causality
     endTiming("L2 typeAnnotation");
+    checkCertificates();  // a program bounded for less than 10 seconds is refused
+    checkValidity(L2);    // an integer remainder that may stop, a signal never valid
+    checkLightTypes(L2);  // FAUST_CHECK_LIGHT_TYPES : the light typing against the certified one
+
+    // the computation form : the decisions of the code, taken once on the certified
+    // program, then the lowerings that change the rounding, outside the cone of the memory
+    // decisions (computeForm.hh) ; the normal form stays for the drawings
+    const Tree N2 = L2;
+    {
+        startTiming("computationForm");
+        ComputeForm cf(L2, /*lower*/ true, LaneOrder::kInterleaved);
+        L2 = cf.program();
+        fConditionProperty.clear();
+        conditionAnnotation(L2);
+        recursivnessAnnotation(L2);
+        endTiming("computationForm");
+    }
 
     startTiming("sharingAnalysis");
     sharingAnalysis(L2, fSharingKey);  // Annotate L2 with sharing count
@@ -150,14 +179,23 @@ Tree InstructionsCompiler::prepare(Tree LS)
     delete fOccMarkup;
     fOccMarkup = new OccMarkup(fConditionProperty);
     fOccMarkup->mark(L2);  // Annotate L2 with occurrences analysis
+    fDefinitions.build(L2);  // the subterms of compound definitions the program holds
+    fDefinitions.countReads(fSharingKey);
     endTiming("occurrences analysis");
+
+    fSelectGuards.clear();
+    if (gGlobal->optionApplies(global::ScopedOption::kGuardedTemps)) {
+        startTiming("selectGuards");
+        fSelectGuards = selectGuards(L2);
+        endTiming("selectGuards");
+    }
 
     endTiming("prepare");
 
     if (gGlobal->gDrawSignals) {
         if (gGlobal->gDrawRetiming) {
             startTiming("retiming");
-            Tree L3 = sigRetiming(L2);
+            Tree L3 = sigRetiming(N2);
             endTiming("retiming");
             startTiming("retimed type annotation");
             typeAnnotation(L3, true);
@@ -166,7 +204,7 @@ Tree InstructionsCompiler::prepare(Tree LS)
             sigToGraph(L3, dotfile);
         }
         ofstream dotfile(subst("$0-sig.dot", gGlobal->makeDrawPath()).c_str());
-        sigToGraph(L2, dotfile);
+        sigToGraph(N2, dotfile);
     }
 
     return L2;
@@ -178,6 +216,8 @@ Tree InstructionsCompiler::prepare2(Tree L0)
 
     recursivnessAnnotation(L0);        // Annotate L0 with recursivness information
     typeAnnotation(L0, true);          // Annotate L0 with type information
+    L0 = ComputeForm(L0).program();    // the decisions of the code (computeForm.hh)
+    recursivnessAnnotation(L0);
     sharingAnalysis(L0, fSharingKey);  // Annotate L0 with sharing count
 
     delete fOccMarkup;
@@ -214,7 +254,9 @@ ValueInst* InstructionsCompiler::dnf2code(Tree cc)
     if (cc == gGlobal->nil) {
         return and2code(c1);
     } else {
-        return IB::genOr(and2code(c1), dnf2code(cc));
+        ValueInst* v1 = and2code(c1);
+        ValueInst* v2 = dnf2code(cc);
+        return IB::genOr(v1, v2);
     }
 }
 
@@ -228,7 +270,9 @@ ValueInst* InstructionsCompiler::and2code(Tree cs)
     if (cs == gGlobal->nil) {
         return CS(c1);
     } else {
-        return IB::genAnd(CS(c1), and2code(cs));
+        ValueInst* v1 = CS(c1);
+        ValueInst* v2 = and2code(cs);
+        return IB::genAnd(v1, v2);
     }
 }
 
@@ -242,7 +286,9 @@ ValueInst* InstructionsCompiler::cnf2code(Tree cs)
     if (cs == gGlobal->nil) {
         return or2code(c1);
     } else {
-        return IB::genAnd(or2code(c1), cnf2code(cs));
+        ValueInst* v1 = or2code(c1);
+        ValueInst* v2 = cnf2code(cs);
+        return IB::genAnd(v1, v2);
     }
 }
 
@@ -256,8 +302,54 @@ ValueInst* InstructionsCompiler::or2code(Tree cs)
     if (cs == gGlobal->nil) {
         return CS(c1);
     } else {
-        return IB::genOr(CS(c1), or2code(cs));
+        ValueInst* v1 = CS(c1);
+        ValueInst* v2 = or2code(cs);
+        return IB::genOr(v1, v2);
     }
+}
+
+// a value that calls a costly function of the libm or divides : its cost is worth a test. The
+// helpers of the code (powers, min and max, wrapping operations) and the roundings are a few
+// instructions, which the C++ compiler computes anyway beside a select.
+namespace {
+struct CostlyValue : public DispatchVisitor {
+    bool fCostly = false;
+
+    using DispatchVisitor::visit;
+
+    void visit(FunCallInst* inst) override
+    {
+        fCostly = fCostly || isCostlyMathFunction(inst->fName);
+        DispatchVisitor::visit(inst);
+    }
+    void visit(BinopInst* inst) override
+    {
+        fCostly = fCostly || inst->fOpcode == kDiv || inst->fOpcode == kRem;
+        DispatchVisitor::visit(inst);
+    }
+};
+}  // namespace
+
+// The value of a temporary read only in one branch of a select2 whose selector is computed
+// once per block : computed under that selector, 0 in the other branch, where it is never read
+// (selectGuards.hh), when it calls a costly function of the libm or divides. The selector is
+// compiled before its branches ; a selector that is not a variable or a constant leaves the
+// temporary as it is.
+ValueInst* InstructionsCompiler::guardedValue(Tree sig, BasicTyped* ctype, ValueInst* exp)
+{
+    auto       g = fSelectGuards.find(sig);
+    ValueInst* sel;
+    if (g == fSelectGuards.end() || !getCompiledExpression(g->second.selector, sel) ||
+        !sel->isSimpleValue()) {
+        return exp;
+    }
+    CostlyValue cost;
+    exp->accept(&cost);
+    if (!cost.fCostly) {
+        return exp;
+    }
+    ValueInst* zero = IB::genTypedZero(ctype);
+    return g->second.second ? IB::genSelect2Inst(sel, exp, zero) : IB::genSelect2Inst(sel, zero, exp);
 }
 
 // Temporary implementation for test purposes
@@ -286,7 +378,7 @@ void InstructionsCompiler::conditionStatistics(Tree l)
 
 void InstructionsCompiler::conditionStatistics(Tree l)
 {
-    map<Tree, int>
+    map<Tree, int, treeorder>
         fConditionStatistics;  // used with the new X,Y:enable --> sigEnable(X*Y,Y != 0) primitive
     for (const auto& p : fConditionProperty) {
         for (Tree lc = p.second; !isNil(lc); lc = tl(lc)) {
@@ -433,11 +525,185 @@ ValueInst* InstructionsCompiler::CS(Tree sig)
     ValueInst* code;
 
     if (!getCompiledExpression(sig, code)) {
-        code = generateCode(sig);
+        if (fSettled && !fInCone && inCone(sig)) {
+            // a root of the cone read outside it : its value in a temporary declared before the
+            // loop, written by the cone (the settled regime, finishSettledRegime)
+            fInCone = true;
+            code    = generateCode(sig);
+            if (!dynamic_cast<LoadVarInst*>(code) && !dynamic_cast<NumValueInst*>(code)) {
+                BasicTyped* ctype;
+                string      vname;
+                getTypedNames(getCertifiedSigType(sig), "Temp", ctype, vname);
+                pushComputeDSPMethod(IB::genDecStackVar(vname, ctype, code));
+                code = IB::genLoadStackVar(vname);
+            }
+            fInCone = false;
+        } else if (fInCone && !inCone(sig)) {
+            // an operand of the cone that is not in it (a number, a slow value) : its statements
+            // where they would be without the regime (a number read with a delay writes its line
+            // at every sample)
+            fInCone = false;
+            code    = generateCode(sig);
+            fInCone = true;
+        } else {
+            code = generateCode(sig);
+        }
         setCompiledExpression(sig, code);
     }
 
     return code;
+}
+
+/**
+ * The cone of the settled regime (LE-REGIME-FIGE) : a node computed at the sample rate, without a
+ * condition, by a stateless operation whose operands are numbers, slow values or nodes of the cone,
+ * or a smoother of a slow target and pole (an IRM) whose line is copied (its delay below
+ * gMaxCopyDelay) : a line that is not written while the block is settled stays exact only when its
+ * cells are shifted at every sample. A delay, a recursion, an input, a table write are not in it.
+ */
+bool InstructionsCompiler::inCone(Tree sig)
+{
+    auto it = fConeMemo.find(sig);
+    if (it != fConeMemo.end()) {
+        return it->second;
+    }
+    fConeMemo[sig] = false;  // a cycle is not in the cone
+    bool r = false;
+    Tree         ix, iy;
+    IrmForm      iform;
+    Occurrences* occ = fOccMarkup->retrieve(sig);
+    // a node read with a delay writes its line at every sample : not in the cone (a smoother
+    // excepted, whose copied line is shifted at every sample)
+    bool delayed = occ != nullptr && occ->getMaxDelay() > 0 && !isCfIrm(sig, ix, iy, iform) && !isSigIRM(sig, ix, iy);
+    if (!delayed && sig->getType() && getCertifiedSigType(sig)->variability() == kSamp &&
+        dynamic_cast<NullValueInst*>(getConditionCode(sig))) {
+        auto operand = [&](Tree b) {
+            return isNum(b) || (b->getType() && getCertifiedSigType(b)->variability() <= kBlock) || inCone(b);
+        };
+        Tree    x, y, z, ff, largs;
+        int     op;
+        IrmForm f;
+        MixForm mf;
+        bool    approx;
+        if (isCfIrm(sig, x, y, f) || isSigIRM(sig, x, y)) {
+            Occurrences* o = fOccMarkup->retrieve(sig);
+            r = getCertifiedSigType(x)->variability() <= kBlock && getCertifiedSigType(y)->variability() <= kBlock &&
+                o != nullptr && o->getMaxDelay() < gGlobal->gMaxCopyDelay;
+        } else if (tvec V; isSigSum(sig, V) || isSigProd(sig, V)) {
+            r = true;
+            for (Tree v : V) {
+                r = r && operand(v);
+            }
+        } else if (tvec T, R; isSigBpf(sig, x, T, R)) {
+            // the thresholds and the regions are signals too
+            r = operand(x);
+            for (Tree v : T) {
+                r = r && operand(v);
+            }
+            for (Tree v : R) {
+                r = r && operand(v);
+            }
+        } else if (isSigBinOp(sig, &op, x, y)) {
+            r = operand(x) && operand(y);
+        } else if (isSigSelect2(sig, x, y, z) || isCfMix(sig, x, y, z, mf) || isSigMix(sig, x, y, z)) {
+            r = operand(x) && operand(y) && operand(z);
+        } else if (isSigIntCast(sig, x) || isSigFloatCast(sig, x) || isCfFrac(sig, x, approx) || isSigNeg(sig, x) ||
+                   isSigFrac(sig, x) || isSigCfrac(sig, x)) {
+            r = operand(x);
+        } else if (isSigFFun(sig, ff, largs)) {
+            r = true;
+            for (Tree l = largs; r && isList(l); l = tl(l)) {
+                r = operand(hd(l));
+            }
+        } else if (sigXtendedData(sig) != nullptr) {
+            r = true;
+            for (Tree b : sig->branches()) {
+                r = r && operand(b);
+            }
+        } else if (getenv("FAUST_TRACE_CONE")) {
+            bool all = true;
+            for (Tree b : sig->branches()) {
+                all = all && (b->getType() == nullptr || operand(b));
+            }
+            if (all) {
+                std::cerr << "CONE-UNKNOWN " << sig->node() << " : " << ppsig(sig, 2) << std::endl;
+            }
+        }
+    }
+    fConeMemo[sig] = r;
+    return r;
+}
+
+/**
+ * A statement of the cone : in the cone's block ; a temporary of the cone is declared before the
+ * loop, where the cone and the loop read it, and written by the cone
+ */
+StatementInst* InstructionsCompiler::pushConeMethod(StatementInst* inst)
+{
+    DeclareVarInst* d = dynamic_cast<DeclareVarInst*>(inst);
+    if (d && (d->getAccess() & Address::kStack)) {
+        pushComputeBlockMethod(IB::genDecStackVar(d->getName(), d->fType));
+        if (d->fValue) {
+            fConeBlock->pushBackInst(IB::genStoreStackVar(d->getName(), d->fValue));
+        }
+        return inst;
+    }
+    fConeBlock->pushBackInst(inst);
+    return inst;
+}
+
+/**
+ * A smoother of the cone moves while its state now differs, bit for bit, from its state before
+ */
+void InstructionsCompiler::addConeTest(ValueInst* now, ValueInst* before, Typed::VarType type)
+{
+    const string suffix = (gGlobal->gFloatSize == 1) ? "f" : (gGlobal->gFloatSize == 3) ? "l" : "";
+    std::vector<Typed::VarType> dtypes = {type, type};
+    Values                      dargs;
+    dargs.push_back(now);
+    dargs.push_back(before);
+    ValueInst* diff = fContainer->pushFunction("faustdiff" + suffix, Typed::kInt32, dtypes, dargs);
+    xtendedCodegen::fNeedMemoHelpers = true;
+    fConeMoving                      = fConeMoving ? IB::genOr(fConeMoving, diff) : diff;
+}
+
+/**
+ * The settled regime, once every output is compiled. Before the loop, after the code of the block,
+ * the cone is run once : it reads only slow values and the past states of its smoothers, and
+ * writes their current states (the sample 0 of the loop computes the same values again). The block
+ * is settled when every smoother is at a fixed point of its update, its current state equal to
+ * its past one bit for bit, and a smoother written by its error when its update leaves it as it
+ * is. The loop runs the updates and the cone at every sample only when the block is not settled.
+ */
+void InstructionsCompiler::finishSettledRegime()
+{
+    if (!fSettled || fConeBlock->fCode.empty()) {
+        return;
+    }
+    BasicCloneVisitor cloner;
+    pushComputeBlockMethod(static_cast<StatementInst*>(fConeBlock->clone(&cloner)));
+    ValueInst* moving = fConeMoving ? fConeMoving : IB::genInt32NumInst(1);
+    pushComputeBlockMethod(IB::genDecStackVar("iSettled", Typed::kInt32, IB::genEqual(moving, IB::genInt32NumInst(0))));
+    if (getenv("FAUST_SETTLED_COUNT")) {
+        // the number of settled blocks, for the tests of the regime
+        pushDeclare(IB::genDecStructVar("iSettledBlocks", IB::genBasicTyped(Typed::kInt32)));
+        pushClearMethod(IB::genStoreStructVar("iSettledBlocks", IB::genInt32NumInst(0)));
+        pushComputeBlockMethod(IB::genStoreStructVar(
+            "iSettledBlocks", IB::genAdd(IB::genLoadStructVar("iSettledBlocks"), IB::genLoadStackVar("iSettled"))));
+    }
+    BlockInst* loop = IB::genBlockInst();
+    for (StatementInst* s : fConeUpdates->fCode) {
+        loop->pushBackInst(s);
+    }
+    for (StatementInst* s : fConeBlock->fCode) {
+        loop->pushBackInst(s);
+    }
+    StatementInst* guard =
+        IB::genIfInst(IB::genEqual(IB::genLoadStackVar("iSettled"), IB::genInt32NumInst(0)), loop);
+    fContainer->pushPreComputeDSPMethod(guard);
+    // a settled block runs the same loop without the cone (CodeLoop::generateScalarLoops)
+    fContainer->getCurLoop()->fSettledGuard = guard;
+    fContainer->getCurLoop()->fSettledFlag  = "iSettled";
 }
 
 CodeContainer* InstructionsCompiler::signal2Container(const string& name, Tree sig)
@@ -445,12 +711,13 @@ CodeContainer* InstructionsCompiler::signal2Container(const string& name, Tree s
     ::Type t = getCertifiedSigType(sig);
 
     CodeContainer* container = fContainer->createScalarContainer(name, t->nature());
+    container->setParentContainers(fContainer);
 
     if (gGlobal->gOutputLang == "rust" || gGlobal->gOutputLang == "julia" ||
         gGlobal->gOutputLang == "asc") {
         InstructionsCompiler1 C(container);
         C.compileSingleSignal(sig);
-    } else if (gGlobal->gOutputLang == "jax") {
+    } else if (gGlobal->isPythonBackend()) {
         InstructionsCompilerJAX C(container);
         C.compileSingleSignal(sig);
     } else if (gGlobal->gOutputLang == "interp") {
@@ -498,23 +765,18 @@ void InstructionsCompiler::compileMultiSignal(Tree L)
 
     startTiming("compileMultiSignal");
 
-    // -diff option may add additional outputs
-    if (gGlobal->gAutoDifferentiate) {
-        // Count number of differentiable parameters, and set number of output channels
-        // accordingly. Transform to symbolic representation first.
-        DiffVarCollector collector(deBruijn2Sym(L));
-        fContainer->setOutputs(static_cast<int>(collector.inputs.size()));
-
-        if (gGlobal->gDetailsSwitch) {
-            cout << "Autodiff: differentiated process has " << fContainer->inputs()
-                 << " inputs, and " << fContainer->outputs() << " outputs.\n\n";
-        }
-    }
-
     // Has to be done *after* gMachinePtrSize is set by the actual backend
     gGlobal->initTypeSizeMap();
 
     L = prepare(L);  // Optimize, share and annotate expression
+
+    // the settled regime : C and C++, one scalar loop, real numbers in float, double or quad
+    // (kScopedOptions, global.cpp)
+    fSettled = gGlobal->optionApplies(global::ScopedOption::kSettledRegime);
+    if (fSettled) {
+        fConeBlock   = IB::genBlockInst();
+        fConeUpdates = IB::genBlockInst();
+    }
 
     // Compile inputs when gInPlace (force caching for in-place transformations)
     if (gGlobal->gInPlace) {
@@ -545,7 +807,7 @@ void InstructionsCompiler::compileMultiSignal(Tree L)
             // special handling Julia backend
             pushComputeBlockMethod(IB::genDeclareBufferIterators(
                 "input", "inputs", fContainer->inputs(), ptr_type, false));
-        } else if (gGlobal->gOutputLang != "jax") {
+        } else if (!gGlobal->isPythonBackend()) {
             // "input" and "inputs" used as a name convention
             if (gGlobal->gOneSampleIO) {
                 for (int index = 0; index < fContainer->inputs(); index++) {
@@ -577,7 +839,7 @@ void InstructionsCompiler::compileMultiSignal(Tree L)
             // special handling for Julia backend
             pushComputeBlockMethod(IB::genDeclareBufferIterators(
                 "output", "outputs", fContainer->outputs(), ptr_type, true));
-        } else if (gGlobal->gOutputLang != "jax") {
+        } else if (!gGlobal->isPythonBackend()) {
             // "output" and "outputs" used as a name convention
             if (gGlobal->gOneSampleIO) {
                 for (int index = 0; index < fContainer->outputs(); index++) {
@@ -597,7 +859,7 @@ void InstructionsCompiler::compileMultiSignal(Tree L)
         }
     }
 
-    // These two vars are only used for JAX
+    // These two vars are only used for NNX/Linen
     string return_string = "state, jnp.stack([";
     string sep           = "";
 
@@ -623,8 +885,7 @@ void InstructionsCompiler::compileMultiSignal(Tree L)
                 pushComputeDSPMethod(IB::genStoreStackVar(name, res));
             }
 
-        } else if (gGlobal->gOutputLang == "jax") {
-            res               = CS(sig);
+        } else if (gGlobal->isPythonBackend()) {
             string result_var = "_result" + to_string(index);
             return_string     = return_string + sep + result_var;
             sep               = ",";
@@ -660,10 +921,12 @@ void InstructionsCompiler::compileMultiSignal(Tree L)
         }
     }
 
-    if (gGlobal->gOutputLang == "jax") {
+    if (gGlobal->isPythonBackend()) {
         return_string = return_string + "])";
         pushPostComputeDSPMethod(IB::genRetInst(IB::genLoadStackVar(return_string)));
     }
+
+    finishSettledRegime();
 
     Tree ui = fUITree.prepareUserInterfaceTree();
     generateUserInterfaceTree(ui, true);
@@ -727,7 +990,7 @@ ValueInst* InstructionsCompiler::generateCode(Tree sig)
 
     // printf("compilation of %p : ", sig); print(sig); printf("\n");
 
-    if (getUserData(sig)) {
+    if (sigXtendedData(sig)) {
         return generateXtended(sig);
     } else if (isSigInt(sig, &i)) {
         return generateIntNumber(sig, i);
@@ -747,6 +1010,42 @@ ValueInst* InstructionsCompiler::generateCode(Tree sig)
         return generatePrefix(sig, x, y);
     } else if (isSigBinOp(sig, &i, x, y)) {
         return generateBinOp(sig, i, x, y);
+    } else if (tvec subs; isSigSum(sig, subs)) {
+        return generateSum(sig, subs);
+    } else if (tvec fs; isSigProd(sig, fs)) {
+        return generateProd(sig, fs);
+    } else if (tvec fir; isSigFIR(sig, fir)) {
+        return generateFIR(sig, fir);
+    } else if (tvec iir; isSigIIR(sig, iir)) {
+        return generateIIR(sig, iir);
+    } else if (Tree ix, ip; isSigIRM(sig, ix, ip)) {
+        faustassert(false);  // translated into the computation form (computeForm.hh)
+        return nullptr;
+    } else if (IrmForm form; isCfIrm(sig, x, y, form)) {
+        return generateIRM(sig, x, y, form);
+    } else if (isSigBpf(sig)) {
+        return generateBpf(sig);
+    } else if (isSigNeg(sig, x)) {
+        return generateNeg(sig, x);
+    } else if (isSigFrac(sig, x)) {
+        faustassert(false);  // translated into the computation form (computeForm.hh)
+        return nullptr;
+    } else if (bool approx; isCfFrac(sig, x, approx)) {
+        return generateRemainder(sig, x, approx ? gGlobal->gFloorApproxPrim : gGlobal->gFloorPrim);
+    } else if (isSigCfrac(sig, x)) {
+        return generateRemainder(sig, x, gGlobal->gRintPrim);
+    } else if (isSigTpt(sig, x)) {
+        return generateTpt(sig, x);
+    } else if (Tree a, p; isSigPhase(sig, a, p)) {
+        faustassert(false);  // translated into the computation form (computeForm.hh)
+        return nullptr;
+    } else if (bool inv; isCfPhase(sig, x, y, inv)) {
+        return generatePhase(sig, x, y, inv);
+    } else if (isSigMix(sig, c, x, y)) {
+        faustassert(false);  // translated into the computation form (computeForm.hh)
+        return nullptr;
+    } else if (MixForm form; isCfMix(sig, c, x, y, form)) {
+        return generateMix(sig, c, x, y, form);
     } else if (isSigFFun(sig, ff, largs)) {
         return generateFFun(sig, ff, largs);
     } else if (isSigFConst(sig, type, name, file)) {
@@ -800,11 +1099,19 @@ ValueInst* InstructionsCompiler::generateCode(Tree sig)
     else if (isSigSoundfile(sig, label)) {
         return generateSoundfile(sig, label);
     } else if (isSigSoundfileLength(sig, sf, x)) {
-        return generateCacheCode(sig, generateSoundfileLength(sig, CS(sf), CS(x)));
+        ValueInst* vsf = CS(sf);
+        ValueInst* vx  = CS(x);
+        return generateCacheCode(sig, generateSoundfileLength(sig, vsf, vx));
     } else if (isSigSoundfileRate(sig, sf, x)) {
-        return generateCacheCode(sig, generateSoundfileRate(sig, CS(sf), CS(x)));
+        ValueInst* vsf = CS(sf);
+        ValueInst* vx  = CS(x);
+        return generateCacheCode(sig, generateSoundfileRate(sig, vsf, vx));
     } else if (isSigSoundfileBuffer(sig, sf, x, y, z)) {
-        return generateCacheCode(sig, generateSoundfileBuffer(sig, CS(sf), CS(x), CS(y), CS(z)));
+        ValueInst* vsf = CS(sf);
+        ValueInst* vx  = CS(x);
+        ValueInst* vy  = CS(y);
+        ValueInst* vz  = CS(z);
+        return generateCacheCode(sig, generateSoundfileBuffer(sig, vsf, vx, vy, vz));
     }
 
     else if (isSigAttach(sig, x, y)) {
@@ -963,7 +1270,7 @@ ValueInst* InstructionsCompiler::generateInput(Tree sig, int idx)
         res = IB::genLoadStackVar(subst("*input$0", T(idx)));
     } else if (gGlobal->gOutputLang == "rust" && gGlobal->gInPlace) {
         res = IB::genLoadStackVar(subst("*io$0", T(idx)));
-    } else if (gGlobal->gOutputLang == "jax") {
+    } else if (gGlobal->isPythonBackend()) {
         res = IB::genLoadArrayStackVar("inputs", IB::genInt32NumInst(idx));
     } else if (gGlobal->gOneSampleIO) {
         res = IB::genLoadStructVar(subst("input$0", T(idx)));
@@ -995,8 +1302,232 @@ ValueInst* InstructionsCompiler::generateBinOp(Tree sig, int opcode, Tree a1, Tr
     } else if ((opcode == kMul) && isMinusOne(a2)) {
         return IB::genNeg(CS(a1));
     } else {
-        return generateCacheCode(sig, IB::genBinopInst(opcode, CS(a1), CS(a2)));
+        // CS compiles a whole subtree : fresh names, declarations, memoisation.
+        // Two of them as arguments of one call run in the order the C++ compiler
+        // picks for arguments, which GCC and clang pick differently, so the
+        // emitted code depended on the compiler that built faust. Sequenced
+        // left to right : the order clang used, hence the code emitted so far.
+        ValueInst* v1 = CS(a1);
+        ValueInst* v2 = CS(a2);
+        // an operation that is not Int32 keeps the default : its code may still be an int
+        // (a comparison minus an int)
+        const bool wrap = binOpWraps(sig, opcode, a1, a2) || getCertifiedSigType(sig)->nature() != kInt;
+        return generateCacheCode(sig, IB::genBinopInst(opcode, v1, v2, wrap));
     }
+}
+
+/**
+ * Prod(f0, ..., fn) : the chain of the node (emitProd).
+ */
+ValueInst* InstructionsCompiler::generateProd(Tree sig, const tvec& factors)
+{
+    struct Ops {
+        InstructionsCompiler* fC;
+        bool                  fInt;
+        ValueInst*            term(Tree t) { return fC->CS(t); }
+        ValueInst*            mul(ValueInst* a, ValueInst* b, bool w) { return IB::genBinopInst(kMul, a, b, w || !fInt); }
+    } ops{this, getCertifiedSigType(sig)->nature() == kInt};
+    return generateCacheCode(sig, emitProd<ValueInst*>(sig, factors, ops));
+}
+
+/**
+ * Sum(t0, ..., tn) : the chain of the node (emitSum).
+ */
+ValueInst* InstructionsCompiler::generateSum(Tree sig, const tvec& subs)
+{
+    struct Ops {
+        InstructionsCompiler* fC;
+        bool                  fInt;
+        ValueInst*            term(Tree t) { return fC->CS(t); }
+        ValueInst*            negatedTerm(Tree t) { return fC->operandAtRate(t); }
+        ValueInst*            add(ValueInst* a, ValueInst* b, bool w) { return IB::genBinopInst(kAdd, a, b, w || !fInt); }
+        ValueInst*            sub(ValueInst* a, ValueInst* b, bool w) { return IB::genBinopInst(kSub, a, b, w || !fInt); }
+        ValueInst*            neg(ValueInst* a, bool w) { return IB::genNeg(a, w || !fInt); }
+        ValueInst*            zero()
+        {
+            return fInt ? static_cast<ValueInst*>(IB::genInt32NumInst(0))
+                        : static_cast<ValueInst*>(IB::genRealNumInst(itfloat(), 0.0));
+        }
+    } ops{this, getCertifiedSigType(sig)->nature() == kInt};
+    return generateCacheCode(sig, emitSum<ValueInst*>(sig, subs, ops));
+}
+
+/**
+ * neg(x) = -x : a negation instruction, cached as every operation (a slow negation read in
+ * a faster context is stored at its rate).
+ */
+ValueInst* InstructionsCompiler::generateNeg(Tree sig, Tree x)
+{
+    ValueInst* v = IB::genNeg(CS(x), negWraps(sig, x) || getCertifiedSigType(sig)->nature() != kInt);
+    return generateCacheCode(sig, v);
+}
+
+/*****************************************************************************
+ Compound operations : the node is the operation of FaustAlgebra, its children
+ the arguments ; the emitter writes the definition, as for a sum or a FIR.
+ *****************************************************************************/
+
+/**
+ * x read where the occurrences did not see it (the operand of a neg that a sum, a FIR or an
+ * IIR subtracts) : stored at its rate when slower than the sample, as it is otherwise.
+ */
+ValueInst* InstructionsCompiler::operandAtRate(Tree x)
+{
+    return (getCertifiedSigType(x)->variability() < kSamp) ? compoundOperand(x) : CS(x);
+}
+
+/**
+ * An operand that the definition reads twice : a variable or a number as it is, an
+ * expression in a variable of its own, placed at the operand's rate.
+ */
+ValueInst* InstructionsCompiler::compoundOperand(Tree x)
+{
+    ValueInst* vx = CS(x);
+    if (dynamic_cast<LoadVarInst*>(vx) || dynamic_cast<NumValueInst*>(vx)) {
+        return vx;
+    }
+    // the variable becomes the operand's compiled expression : a second read finds it
+    return setCompiledExpression(x, generateVariableStore(x, vx));
+}
+
+/**
+ * A part of a definition slower than its consumer, stored at its own rate : a constant
+ * in the instance, a slow value at the block (what a slow node in a faster context is).
+ */
+ValueInst* InstructionsCompiler::compoundSlowStore(int variability, ValueInst* exp, bool isInt)
+{
+    faustassert(variability == kKonst || variability == kBlock);
+    BasicTyped* ctype = IB::genBasicTyped(isInt ? Typed::kInt32 : itfloat());
+    if (variability == kKonst) {
+        string vname = subst("f$0", gGlobal->getFreshID("Const"));
+        pushDeclare(IB::genDecStructVar(vname, ctype));
+        pushInitMethod(IB::genStoreStructVar(vname, exp));
+        return IB::genLoadStructVar(vname);
+    }
+    string vname = subst("f$0", gGlobal->getFreshID("Slow"));
+    if (gGlobal->gExtControl) {
+        if (gGlobal->gMemoryManager >= 1) {
+            if (isInt) {
+                pushControlDeclare(fContainer->fIntControl->store(exp));
+                return fContainer->fIntControl->load();
+            }
+            pushControlDeclare(fContainer->fRealControl->store(exp));
+            return fContainer->fRealControl->load();
+        }
+        pushDeclare(IB::genDecStructVar(vname, ctype));
+        pushControlDeclare(IB::genStoreStructVar(vname, exp));
+        return IB::genLoadStructVar(vname);
+    }
+    pushComputeBlockMethod(IB::genDecStackVar(vname, ctype, exp));
+    return IB::genLoadStackVar(vname);
+}
+
+/**
+ * frac(x) = x - floor(x), cfrac(x) = x - rint(x) : x computed once, the rounding by its
+ * primitive, then the subtraction.
+ */
+ValueInst* InstructionsCompiler::generateRemainder(Tree sig, Tree x, xtended* round)
+{
+    // the program's own rounding of x, when it holds one
+    Tree held = (round == gGlobal->gRintPrim) ? fDefinitions.rintOf(x) : fDefinitions.floorOf(x);
+    if (held != nullptr) {
+        ValueInst* hx = compoundOperand(x);
+        ValueInst* hr = compoundOperand(held);
+        return generateCacheCode(sig, IB::genBinopInst(kSub, hx, hr));
+    }
+    ValueInst*     vx = compoundOperand(x);
+    Values         args{vx};
+    vector<::Type> types{getCertifiedSigType(x)};
+    ValueInst*     r = static_cast<xtendedCodegen*>(round)->generateCode(fContainer, args,
+                                                                         getCertifiedSigType(sig), types);
+    return generateCacheCode(sig, IB::genBinopInst(kSub, vx, r));
+}
+
+/**
+ * tpt(x) = x / (x + 1) : x computed once.
+ */
+ValueInst* InstructionsCompiler::generateTpt(Tree sig, Tree x)
+{
+    ValueInst* vx   = compoundOperand(x);
+    Tree       held = fDefinitions.plusOneOf(x);  // the program's own x + 1
+    ValueInst* d    = held ? compoundOperand(held)
+                           : IB::genBinopInst(kAdd, vx, IB::genRealNumInst(itfloat(), 1.0));
+    return generateCacheCode(sig, IB::genBinopInst(kDiv, vx, d));
+}
+
+/**
+ * phase(x, p) = (x % p) / p : the program's own remainder when it holds one (the
+ * definition of a counter, ba.period), read from its variable ; the division is real, a
+ * product by 1/p when the node says so (byInverse, phaseByReciprocal on the certified p).
+ */
+ValueInst* InstructionsCompiler::generatePhase(Tree sig, Tree x, Tree p, bool byInverse)
+{
+    const bool isInt = getCertifiedSigType(x)->nature() == kInt && getCertifiedSigType(p)->nature() == kInt;
+    ValueInst* vp    = compoundOperand(p);
+    ValueInst* vr;
+    if (Tree held = fDefinitions.remOf(x, p)) {
+        vr = compoundOperand(held);
+    } else if (isInt) {
+        vr = IB::genBinopInst(kRem, compoundOperand(x), vp);
+    } else {
+        Values         args{compoundOperand(x), vp};
+        vector<::Type> types{getCertifiedSigType(x), getCertifiedSigType(p)};
+        vr = static_cast<xtendedCodegen*>(gGlobal->gFmodPrim)->generateCode(fContainer, args,
+                                                                            getCertifiedSigType(x), types);
+    }
+    if (isInt) {
+        BasicTyped* ft = genFloatType(getCertifiedSigType(sig));
+        vr             = IB::genCastInst(vr, ft);
+        vp             = IB::genCastInst(vp, ft);
+        if (byInverse) {
+            ValueInst* one = IB::genRealNumInst(itfloat(), 1.0);
+            ValueInst* inv = compoundSlowStore(getCertifiedSigType(p)->variability(),
+                                               IB::genBinopInst(kDiv, one, vp));
+            // the product in a variable : the text printers write a product nested on the
+            // right without parentheses (k * r * inv is (k * r) * inv in C) ; stored, the
+            // phase is r * inv whatever multiplies it
+            ValueInst* ph = IB::genBinopInst(kMul, vr, inv);
+            return setCompiledExpression(sig, generateVariableStore(sig, ph));
+        }
+    }
+    return generateCacheCode(sig, IB::genBinopInst(kDiv, vr, vp));
+}
+
+/**
+ * mix(c, a, b) = (1 - c) * a + c * b, computed as an interpolation from the operand whose
+ * weight may be near 1 (the form of the node, itv::mixFromB on the certified c) :
+ * b + (1 - c) * (a - b) when c >= 1/2, 1 - c being then exact, a + c * (b - a) otherwise.
+ * Either keeps its fixed point exactly, and costs about one rounding of the result when the
+ * weight of the difference is small (a slow smoother) ; the interval of the node bounds
+ * this same computation.
+ */
+ValueInst* InstructionsCompiler::generateMix(Tree sig, Tree c, Tree a, Tree b, MixForm form)
+{
+    ValueInst* va = compoundOperand(a);
+    ValueInst* vb = compoundOperand(b);
+    // c written 1 - t : b + t * (a - b), 1 - t never computed (mixForm.hh)
+    if (form == MixForm::kFromWeight) {
+        Tree t;
+        faustassert(mixComplementOf(c, t));
+        ValueInst* vt = compoundOperand(t);
+        ValueInst* d  = IB::genBinopInst(kSub, va, vb);
+        ValueInst* p  = IB::genBinopInst(kMul, vt, d);
+        return generateCacheCode(sig, IB::genBinopInst(kAdd, vb, p));
+    }
+    ValueInst* vc = compoundOperand(c);
+    if (form == MixForm::kFromB) {
+        const int  vrc = getCertifiedSigType(c)->variability();
+        ValueInst* w   = IB::genBinopInst(kSub, IB::genRealNumInst(itfloat(), 1.0), vc);
+        if (vrc < getCertifiedSigType(sig)->variability() && vrc != kSamp) {
+            w = compoundSlowStore(vrc, w);  // 1 - c at the rate of c
+        }
+        ValueInst* d = IB::genBinopInst(kSub, va, vb);
+        ValueInst* p = IB::genBinopInst(kMul, w, d);
+        return generateCacheCode(sig, IB::genBinopInst(kAdd, vb, p));
+    }
+    ValueInst* d = IB::genBinopInst(kSub, vb, va);
+    ValueInst* p = IB::genBinopInst(kMul, vc, d);
+    return generateCacheCode(sig, IB::genBinopInst(kAdd, va, p));
 }
 
 /*****************************************************************************
@@ -1024,7 +1555,18 @@ ValueInst* InstructionsCompiler::generateFFun(Tree sig, Tree ff, Tree largs)
         // Add function declaration
         FunTyped* fun_type = IB::genFunTyped(args_types, genBasicFIRTyped(ffrestype(ff)));
         pushExtGlobalDeclare(IB::genDeclareFunInst(funname, fun_type));
-        return generateCacheCode(sig, IB::genFunCallInst(funname, args_value));
+
+        // For the NNX/Linen backends, skip caching for random_* functions to ensure independent
+        // streams Each call should generate fresh random values, not reuse cached results
+        bool is_random_ffun = gGlobal->isPythonBackend() && isNNXRandomFunction(funname);
+
+        if (is_random_ffun) {
+            // Don't cache - each call should be independent
+            return IB::genFunCallInst(funname, args_value);
+        } else {
+            // Normal caching behavior for other functions
+            return generateCacheCode(sig, IB::genFunCallInst(funname, args_value));
+        }
     } else {
         stringstream error;
         error << "ERROR : calling foreign function '" << funname << "'"
@@ -1077,6 +1619,20 @@ ValueInst* InstructionsCompiler::generateCacheCode(Tree sig, ValueInst* exp)
 
     // Check for expression occuring in delays
     if (o->getMaxDelay() > 0) {
+        string existing;
+        if (getVectorNameProperty(sig, existing)) {
+            // The line was pre-allocated by a deferred delay access
+            // (decoupled write, see generateDelayAccess) : reuse its name,
+            // the computation and the write are emitted now.
+            ::Type t = getCertifiedSigType(sig);
+            ctype    = (t->nature() == kInt) ? IB::genBasicTyped(Typed::kInt32) : genFloatType(t);
+            if (sharing > 1) {
+                return generateDelayVec(sig, generateVariableStore(sig, exp), ctype, existing,
+                                        o->getMaxDelay());
+            } else {
+                return generateDelayVec(sig, exp, ctype, existing, o->getMaxDelay());
+            }
+        }
         getTypedNames(getCertifiedSigType(sig), "Vec", ctype, vname);
         if (sharing > 1) {
             return generateDelayVec(sig, generateVariableStore(sig, exp), ctype, vname,
@@ -1202,7 +1758,7 @@ ValueInst* InstructionsCompiler::generateVariableStore(Tree sig, ValueInst* exp)
             } else {
                 if (dynamic_cast<NullValueInst*>(getConditionCode(sig))) {
                     // "Temp" variables are declared as locals in 'frame' or 'compute'
-                    pushComputeDSPMethod(IB::genDecStackVar(vname, ctype, exp));
+                    pushComputeDSPMethod(IB::genDecStackVar(vname, ctype, guardedValue(sig, ctype, exp)));
                     return IB::genLoadStackVar(vname);
                 } else {
                     getTypedNames(t, "TempPerm", ctype, vname_perm);
@@ -1254,7 +1810,9 @@ ValueInst* InstructionsCompiler::generateBitCast(Tree sig, Tree x)
 
 ValueInst* InstructionsCompiler::generateFloatCast(Tree sig, Tree x)
 {
-    return generateCacheCode(sig, IB::genCastInst(CS(x), genFloatType(getCertifiedSigType(sig))));
+    ValueInst*  vx = CS(x);
+    BasicTyped* ft = genFloatType(getCertifiedSigType(sig));
+    return generateCacheCode(sig, IB::genCastInst(vx, ft));
 }
 
 /*****************************************************************************
@@ -1269,7 +1827,9 @@ ValueInst* InstructionsCompiler::generateButtonAux(Tree sig, Tree path, const st
     pushDeclare(IB::genDecStructVar(varname, type));
     pushResetUIInstructions(
         IB::genStoreStructVar(varname, IB::genRealNumInst(Typed::kFloatMacro, 0)));
-    fUITree.addUIWidget(reverse(tl(path)), uiWidget(hd(path), tree(varname), sig));
+    Tree uipath   = reverse(tl(path));
+    Tree uiwidget = uiWidget(hd(path), tree(varname), sig);
+    fUITree.addUIWidget(uipath, uiwidget);
 
     // Cast to internal float
     return generateCacheCode(sig, genCastedInput(IB::genLoadStructVar(varname)));
@@ -1294,7 +1854,9 @@ ValueInst* InstructionsCompiler::generateSliderAux(Tree sig, Tree path, Tree cur
     pushDeclare(IB::genDecStructVar(varname, type));
     pushResetUIInstructions(
         IB::genStoreStructVar(varname, IB::genRealNumInst(Typed::kFloatMacro, tree2double(cur))));
-    fUITree.addUIWidget(reverse(tl(path)), uiWidget(hd(path), tree(varname), sig));
+    Tree uipath   = reverse(tl(path));
+    Tree uiwidget = uiWidget(hd(path), tree(varname), sig);
+    fUITree.addUIWidget(uipath, uiwidget);
 
     // Cast to internal float
     return generateCacheCode(sig, genCastedInput(IB::genLoadStructVar(varname)));
@@ -1319,7 +1881,9 @@ ValueInst* InstructionsCompiler::generateBargraphAux(Tree sig, Tree path, ValueI
 {
     string varname = gGlobal->getFreshID(name);
     pushDeclare(IB::genDecStructVar(varname, IB::genFloatMacroTyped()));
-    fUITree.addUIWidget(reverse(tl(path)), uiWidget(hd(path), tree(varname), sig));
+    Tree uipath   = reverse(tl(path));
+    Tree uiwidget = uiWidget(hd(path), tree(varname), sig);
+    fUITree.addUIWidget(uipath, uiwidget);
 
     ::Type t = getCertifiedSigType(sig);
 
@@ -1367,7 +1931,11 @@ ValueInst* InstructionsCompiler::generateSoundfile(Tree sig, Tree path)
     string varname = gGlobal->getFreshID("fSoundfile");
     string SFcache = varname + "ca";
 
-    fUITree.addUIWidget(reverse(tl(path)), uiWidget(hd(path), tree(varname), sig));
+    Tree uipath   = reverse(tl(path));
+
+    Tree uiwidget = uiWidget(hd(path), tree(varname), sig);
+
+    fUITree.addUIWidget(uipath, uiwidget);
 
     pushDeclare(IB::genDecStructVar(varname, Typed::kSound_ptr));
 
@@ -1409,14 +1977,16 @@ ValueInst* InstructionsCompiler::generateSoundfileLength(Tree sig, ValueInst* sf
 
     if (gGlobal->gExtControl) {
         // Struct access using an index that will be converted as a field name
-        ValueInst* v1 = IB::genLoadStructPtrVar(SFcache, Address::kStruct, IB::genInt32NumInst(1));
+        ValueInst* v1 = IB::genLoadStructPtrVar(SFcache, Address::kStruct,
+                                                IB::genInt32NumInst(Soundfile::kLength));
 
         pushDeclare(IB::genDecStructVar(SFcache_length, type));
         pushControlDeclare(IB::genStoreStructVar(SFcache_length, v1));
         return IB::genLoadArrayStructVar(SFcache_length, x);
     } else {
         // Struct access using an index that will be converted as a field name
-        ValueInst* v1 = IB::genLoadStructPtrVar(SFcache, Address::kStack, IB::genInt32NumInst(1));
+        ValueInst* v1 = IB::genLoadStructPtrVar(SFcache, Address::kStack,
+                                                IB::genInt32NumInst(Soundfile::kLength));
 
         pushComputeBlockMethod(IB::genDecStackVar(SFcache_length, type, v1));
         return IB::genLoadArrayStackVar(SFcache_length, x);
@@ -1435,14 +2005,16 @@ ValueInst* InstructionsCompiler::generateSoundfileRate(Tree sig, ValueInst* sf, 
 
     if (gGlobal->gExtControl) {
         // Struct access using an index that will be converted as a field name
-        ValueInst* v1 = IB::genLoadStructPtrVar(SFcache, Address::kStruct, IB::genInt32NumInst(2));
+        ValueInst* v1 =
+            IB::genLoadStructPtrVar(SFcache, Address::kStruct, IB::genInt32NumInst(Soundfile::kSR));
 
         pushDeclare(IB::genDecStructVar(SFcache_rate, type));
         pushControlDeclare(IB::genStoreStructVar(SFcache_rate, v1));
         return IB::genLoadArrayStructVar(SFcache_rate, x);
     } else {
         // Struct access using an index that will be converted as a field name
-        ValueInst* v1 = IB::genLoadStructPtrVar(SFcache, Address::kStack, IB::genInt32NumInst(2));
+        ValueInst* v1 =
+            IB::genLoadStructPtrVar(SFcache, Address::kStack, IB::genInt32NumInst(Soundfile::kSR));
 
         pushComputeBlockMethod(IB::genDecStackVar(SFcache_rate, type, v1));
         return IB::genLoadArrayStackVar(SFcache_rate, x);
@@ -1464,16 +2036,33 @@ ValueInst* InstructionsCompiler::generateSoundfileBuffer(Tree sig, ValueInst* sf
     string SFcache_buffer_chan = gGlobal->getFreshID(SFcache + "_bu_ch");
     string SFcache_offset      = gGlobal->getFreshID(SFcache + "_of");
 
+    /*
+     The requested channel 'x' can be higher than the real number of channels of the soundfile
+     (for instance a stereo file read with soundfile(label, 4)): the real channels are then
+     duplicated by reading channel 'x % fChannels'. The runtime has to set fChannels >= 1 and
+     to provide fChannels buffers. The channel is computed once per block, with the buffer.
+    */
+    auto wrapChannel = [&](Address::AccessType access) -> ValueInst* {
+        // Channel 0 always exists
+        Int32NumInst* chan = dynamic_cast<Int32NumInst*>(x);
+        if (chan && chan->fNum == 0) {
+            return x;
+        }
+        return IB::genRem(
+            x, IB::genLoadStructPtrVar(SFcache, access, IB::genInt32NumInst(Soundfile::kChannels)));
+    };
+
     if (gGlobal->gExtControl) {
         // Struct access using an index that will be converted as a field name
-        ValueInst* v1 = IB::genLoadStructPtrVar(SFcache, Address::kStruct, IB::genInt32NumInst(3));
+        ValueInst* v1 = IB::genLoadStructPtrVar(SFcache, Address::kStruct,
+                                                IB::genInt32NumInst(Soundfile::kOffset));
 
         pushDeclare(IB::genDecStructVar(SFcache_offset, type3));
         pushControlDeclare(IB::genStoreStructVar(SFcache_offset, v1));
 
         // Struct access using an index that will be converted as a field name
-        LoadVarInst* load1 =
-            IB::genLoadStructPtrVar(SFcache, Address::kStruct, IB::genInt32NumInst(0));
+        LoadVarInst* load1 = IB::genLoadStructPtrVar(SFcache, Address::kStruct,
+                                                     IB::genInt32NumInst(Soundfile::kBuffers));
 
         pushDeclare(IB::genDecStructVar(SFcache_buffer, type1));
         // SFcache_buffer type is void* and has to be casted in the runtime buffer type
@@ -1481,26 +2070,29 @@ ValueInst* InstructionsCompiler::generateSoundfileBuffer(Tree sig, ValueInst* sf
 
         pushDeclare(IB::genDecStructVar(SFcache_buffer_chan, IB::genArrayTyped(type2, 0)));
         pushControlDeclare(IB::genStoreStructVar(
-            SFcache_buffer_chan, IB::genLoadStructPtrVar(SFcache_buffer, Address::kStruct, x)));
+            SFcache_buffer_chan, IB::genLoadStructPtrVar(SFcache_buffer, Address::kStruct,
+                                                         wrapChannel(Address::kStruct))));
 
         return IB::genLoadStructPtrVar(SFcache_buffer_chan, Address::kStruct,
                                        IB::genAdd(IB::genLoadArrayStructVar(SFcache_offset, y), z));
     } else {
         // Struct access using an index that will be converted as a field name
-        ValueInst* v1 = IB::genLoadStructPtrVar(SFcache, Address::kStack, IB::genInt32NumInst(3));
+        ValueInst* v1 = IB::genLoadStructPtrVar(SFcache, Address::kStack,
+                                                IB::genInt32NumInst(Soundfile::kOffset));
 
         pushComputeBlockMethod(IB::genDecStackVar(SFcache_offset, type3, v1));
 
         // Struct access using an index that will be converted as a field name
-        LoadVarInst* load1 =
-            IB::genLoadStructPtrVar(SFcache, Address::kStack, IB::genInt32NumInst(0));
+        LoadVarInst* load1 = IB::genLoadStructPtrVar(SFcache, Address::kStack,
+                                                     IB::genInt32NumInst(Soundfile::kBuffers));
 
         // SFcache_buffer type is void* and has to be casted in the runtime buffer type
         pushComputeBlockMethod(
             IB::genDecStackVar(SFcache_buffer, type1, IB::genCastInst(load1, type1)));
         pushComputeBlockMethod(
             IB::genDecStackVar(SFcache_buffer_chan, IB::genArrayTyped(type2, 0),
-                               IB::genLoadStructPtrVar(SFcache_buffer, Address::kStack, x)));
+                               IB::genLoadStructPtrVar(SFcache_buffer, Address::kStack,
+                                                       wrapChannel(Address::kStack))));
         return IB::genLoadStructPtrVar(SFcache_buffer_chan, Address::kStack,
                                        IB::genAdd(IB::genLoadArrayStackVar(SFcache_offset, y), z));
     }
@@ -1521,11 +2113,29 @@ ValueInst* InstructionsCompiler::generateAttach(Tree sig, Tree x, Tree y)
 
 ValueInst* InstructionsCompiler::generateSigGen(Tree sig, Tree content)
 {
+    if (gGlobal->gMemoryManager >= 0 && fContainer->getTopParentContainer() != fContainer) {
+        // The memory manager is a static field of the main class, defined after the generators
+        stringstream error;
+        error << "ERROR : a read-write table inside the generator of another table is not "
+                 "supported with -mem (--memory-manager)"
+              << endl;
+        throw faustexception(error.str());
+    }
+
     string cname   = gGlobal->getFreshID(fContainer->getClassName() + "SIG");
     string signame = gGlobal->getFreshID("sig");
 
     CodeContainer* subcontainer = signal2Container(cname, content);
-    fContainer->addSubContainer(subcontainer);
+    // Remember the element type the table will be declared with, so the
+    // generated fill function agrees with it. genFloatType is virtual and
+    // returns the interval-derived fixed type in fixed-point mode.
+    ::Type content_type = getCertifiedSigType(content);
+    if (content_type->nature() != kInt) {
+        subcontainer->setTableElemType(genFloatType(content_type));
+    }
+    // The class of a generator belongs to the program, after the classes it uses
+    fContainer->getTopParentContainer()->addSubContainer(subcontainer);
+    fGeneratorContainers[content] = subcontainer;
 
     // We must allocate an object of type "cname"
     Values args;
@@ -1560,7 +2170,16 @@ ValueInst* InstructionsCompiler::generateStaticSigGen(Tree sig, Tree content)
     string signame = gGlobal->getFreshID("sig");
 
     CodeContainer* subcontainer = signal2Container(cname, content);
-    fContainer->addSubContainer(subcontainer);
+    // Remember the element type the table will be declared with, so the
+    // generated fill function agrees with it. genFloatType is virtual and
+    // returns the interval-derived fixed type in fixed-point mode.
+    ::Type content_type = getCertifiedSigType(content);
+    if (content_type->nature() != kInt) {
+        subcontainer->setTableElemType(genFloatType(content_type));
+    }
+    // The class of a generator belongs to the program, after the classes it uses
+    fContainer->getTopParentContainer()->addSubContainer(subcontainer);
+    fGeneratorContainers[content] = subcontainer;
 
     // We must allocate an object of type "cname"
     Values args;
@@ -1655,7 +2274,7 @@ ValueInst* InstructionsCompiler::generateTable(Tree sig, Tree tsize, Tree conten
     args2.push_back(signame);
     args2.push_back(IB::genInt32NumInst(size));
     // HACK for Rust backend
-    if (gGlobal->gInlineTable){
+    if (gGlobal->gInlineTable) {
         args2.push_back(IB::genLoadStructVar(vname));
     } else {
         args2.push_back(IB::genLoadMutRefStructVar(vname));
@@ -1680,6 +2299,22 @@ ValueInst* InstructionsCompiler::generateStaticTable(Tree sig, Tree tsize, Tree 
 
     faustassert(isSigGen(content, g));
 
+    // A constant table belongs to the program : declared and filled once, whatever the
+    // generators that read it (LES-TABLES-DU-PROGRAMME)
+    CodeContainer* top = fContainer->getTopParentContainer();
+    if (top->getConstantTable(sig, vname)) {
+        return (gGlobal->gInlineTable) ? IB::genLoadStructVar(vname)
+                                       : IB::genLoadStaticStructVar(vname);
+    }
+    if (gGlobal->gInlineTable && top != fContainer) {
+        // The generator would read the table in its own struct
+        stringstream error;
+        error << "ERROR : a table read by the generator of another table is not supported with "
+                 "-it (--inline-table)"
+              << endl;
+        throw faustexception(error.str());
+    }
+
     if (!getCompiledExpression(content, signame)) {
         signame = setCompiledExpression(content, generateStaticSigGen(content, g));
     } else {
@@ -1693,8 +2328,9 @@ ValueInst* InstructionsCompiler::generateStaticTable(Tree sig, Tree tsize, Tree 
             if (gGlobal->gMemoryManager >= 0) {
                 args.push_back(IB::genLoadStaticStructVar("fManager"));
             }
+            // The object fills a static table : it lives in the static init
             ValueInst* obj = IB::genFunCallInst("new" + kvnames.first, args);
-            pushInitMethod(IB::genDecStackVar(
+            pushStaticInitMethod(IB::genDecStackVar(
                 kvnames.second,
                 IB::genNamedTyped(kvnames.first, IB::genBasicTyped(Typed::kObj_ptr)), obj));
 
@@ -1707,7 +2343,7 @@ ValueInst* InstructionsCompiler::generateStaticTable(Tree sig, Tree tsize, Tree 
                 if (gGlobal->gMemoryManager >= 0) {
                     args3.push_back(IB::genLoadStaticStructVar("fManager"));
                 }
-                pushPostInitMethod(IB::genVoidFunCallInst("delete" + kvnames.first, args3));
+                pushPostStaticInitMethod(IB::genVoidFunCallInst("delete" + kvnames.first, args3));
             }
         }
     }
@@ -1718,6 +2354,14 @@ ValueInst* InstructionsCompiler::generateStaticTable(Tree sig, Tree tsize, Tree 
     string tablename;
     getTableNameProperty(content, tablename);
     vname += tablename;
+    top->setConstantTable(sig, vname);
+
+    // A static table is declared with the class of its generator, before every class that reads it
+    auto gen_container = fGeneratorContainers.find(g);
+    faustassert(gen_container != fGeneratorContainers.end());
+    auto pushTableDeclare = [&](StatementInst* inst) {
+        return gen_container->second->pushGlobalDeclare(inst);
+    };
 
     // Table declaration
     if (gGlobal->gInlineTable) {
@@ -1725,7 +2369,7 @@ ValueInst* InstructionsCompiler::generateStaticTable(Tree sig, Tree tsize, Tree 
         pushDeclare(IB::genDecStructVar(vname, IB::genArrayTyped(ctype, size)));
     } else if (gGlobal->gMemoryManager == 0) {
         // The table is defined as a pointer to be allocated by the memory manager
-        pushGlobalDeclare(
+        pushTableDeclare(
             IB::genDecStaticStructVar(vname, IB::genArrayTyped(ctype, 0), IB::genInt32NumInst(0)));
 
         // The table has to be allocated and destroyed using the memory manager
@@ -1743,7 +2387,7 @@ ValueInst* InstructionsCompiler::generateStaticTable(Tree sig, Tree tsize, Tree 
 
     } else {
         // The table is statically allocated
-        pushGlobalDeclare(IB::genDecStaticStructVar(vname, IB::genArrayTyped(ctype, size)));
+        pushTableDeclare(IB::genDecStaticStructVar(vname, IB::genArrayTyped(ctype, size)));
     }
 
     // Keep table size in bytes
@@ -1799,16 +2443,18 @@ ValueInst* InstructionsCompiler::generateWRTbl(Tree sig, Tree size, Tree gen, Tr
     faustassert(load_value);
     string vname = load_value->fAddress->getName();
 
+    ValueInst* vwi = CS(wi);
+    ValueInst* vws = CS(ws);
     switch (getCertifiedSigType(sig)->variability()) {
         case kKonst:
-            pushInitMethod(IB::genStoreArrayStructVar(vname, CS(wi), CS(ws)));
+            pushInitMethod(IB::genStoreArrayStructVar(vname, vwi, vws));
             break;
         case kBlock:
-            pushComputeBlockMethod(IB::genStoreArrayStructVar(vname, CS(wi), CS(ws)));
+            pushComputeBlockMethod(IB::genStoreArrayStructVar(vname, vwi, vws));
             break;
         default:
             pushComputeDSPMethod(IB::genControlInst(
-                getConditionCode(sig), IB::genStoreArrayStructVar(vname, CS(wi), CS(ws))));
+                getConditionCode(sig), IB::genStoreArrayStructVar(vname, vwi, vws)));
             break;
     }
 
@@ -1873,6 +2519,121 @@ ValueInst* InstructionsCompiler::generateRecProj(Tree sig, Tree r, int i)
 /**
  * Generate code for a group of mutually recursive definitions
  */
+/**
+ * Is this delay amount always 1 or more ? A constant >= 1, or an amount
+ * whose typed interval starts at 1 or more (the frontend places 1 + d on
+ * a dissolved alias, and the interval typing keeps the 1). An amount that
+ * may be 0 is an instantaneous read.
+ */
+static bool delayIsPositive(Tree y)
+{
+    int d;
+    if (isSigInt(y, &d)) {
+        return d >= 1;
+    }
+    ::Type t = getCertifiedSigType(y);
+    if (t) {
+        itv::interval it = t->getInterval();
+        return it.isValid() && it.lo() >= 1;
+    }
+    return false;
+}
+
+/**
+ * Is this delayed read of a projection a read of PAST state ?
+ */
+static bool isPastProjRead(Tree x, Tree y)
+{
+    int  i;
+    Tree g;
+    return isProj(x, &i, g) && delayIsPositive(y);
+}
+
+/**
+ * Members of the recursive group `group` read at the CURRENT tick by
+ * expression t : directly, or through a compound read at delay 0. Any read
+ * at a delay of 1 or more is past state and stops the walk, a delayed
+ * compound included : its line write is ordered by the deferral above,
+ * not by the member order (descending into it would draw a dependency
+ * edge for every past read and knot the members into false cycles).
+ */
+static void instantaneousReferees(Tree t, Tree group, std::set<int>& out, std::set<Tree>& seen)
+{
+    std::vector<Tree> work{t};
+    while (!work.empty()) {
+        Tree n = work.back();
+        work.pop_back();
+        if (!seen.insert(n).second) {
+            continue;
+        }
+        int  i;
+        Tree x, y;
+        if (isProj(n, &i, x)) {
+            if (x == group) {
+                out.insert(i);
+            }
+            continue;
+        }
+        if (isSigDelay(n, x, y) && delayIsPositive(y)) {
+            work.push_back(y);  // the amount only : the read is past state
+            continue;
+        }
+        for (int k = 0; k < n->arity(); k++) {
+            work.push_back(n->branch(k));
+        }
+    }
+}
+
+/**
+ * Emission order of the members of a recursive group : every member after
+ * the members it reads at the current tick (a topological order on the
+ * instantaneous references, definition order among the free ones). An
+ * instantaneous cycle cannot come from a causal program ; should one
+ * remain, its members follow in definition order.
+ */
+std::vector<int> InstructionsCompiler::instantaneousMemberOrder(Tree sig, Tree le,
+                                                                const std::vector<bool>& used)
+{
+    int                        N = len(le);
+    std::vector<std::set<int>> deps(N);
+    for (int i = 0; i < N; i++) {
+        if (used[i]) {
+            std::set<Tree> seen;
+            instantaneousReferees(nth(le, i), sig, deps[i], seen);
+            deps[i].erase(i);
+        }
+    }
+    std::vector<int>  order;
+    std::vector<bool> done(N, false);
+    bool              progress = true;
+    while (progress) {
+        progress = false;
+        for (int i = 0; i < N; i++) {
+            if (done[i]) {
+                continue;
+            }
+            bool ready = true;
+            for (int j : deps[i]) {
+                if (!done[j] && used[j]) {
+                    ready = false;
+                    break;
+                }
+            }
+            if (ready) {
+                done[i] = true;
+                order.push_back(i);
+                progress = true;
+            }
+        }
+    }
+    for (int i = 0; i < N; i++) {
+        if (!done[i]) {
+            order.push_back(i);
+        }
+    }
+    return order;
+}
+
 ValueInst* InstructionsCompiler::generateRec(Tree sig, Tree var, Tree le, int index)
 {
     int N = len(le);
@@ -1900,20 +2661,126 @@ ValueInst* InstructionsCompiler::generateRec(Tree sig, Tree var, Tree le, int in
         }
     }
 
-    // Generate delayline for each element of a recursive definition
+    // Members not yet stored : the line writes triggered while compiling
+    // the definitions must not read their current value (decoupled write,
+    // see generateDelayAccess)
     for (int i = 0; i < N; i++) {
+        if (used[i]) {
+            fUnstoredRecMembers.insert(sigProj(i, sig));
+        }
+    }
+
+    // Emission order : a member is stored before every member that reads
+    // it at the current tick, directly or through a compound computed at
+    // the current tick (the deferred line writes above rely on it : a
+    // delay-0 access never meets a pending line when the referee is
+    // already stored). Definition order otherwise. The frontend places
+    // the one-tick delay on every ~ and letrec crossing, so definition
+    // order was topological by construction ; the delayed-alias
+    // dissolution of normalizeRecGroups produces instantaneous reads
+    // between members in any order (fdnrev0 : three members read a
+    // later member at the current tick, one sample late).
+    std::vector<int> order = instantaneousMemberOrder(sig, le, used);
+
+    // Generate delayline for each element of a recursive definition
+    for (int i : order) {
         if (used[i]) {
             Address::AccessType access;
             ValueInst*          ccs = getConditionCode(nth(le, i));
+            ValueInst*          def = CS(nth(le, i));
             if (index == i) {
-                res = generateDelayLine(CS(nth(le, i)), ctype[i], vname[i], delay[i], access, ccs);
+                res = generateDelayLine(def, ctype[i], vname[i], delay[i], access, ccs);
             } else {
-                generateDelayLine(CS(nth(le, i)), ctype[i], vname[i], delay[i], access, ccs);
+                generateDelayLine(def, ctype[i], vname[i], delay[i], access, ccs);
             }
+            fUnstoredRecMembers.erase(sigProj(i, sig));
+            flushPendingDelayWrites();
         }
     }
 
     return res;
+}
+
+/**
+ * Deferred line writes (decoupled write, see generateDelayAccess) : emit the
+ * pending expressions whose recursive reads are all stored by now. Compiling
+ * one may defer new ones ; loop until stable. Expressions still reaching an
+ * unstored member stay pending for a later store.
+ */
+void InstructionsCompiler::flushPendingDelayWrites()
+{
+    bool progress = true;
+    while (progress) {
+        progress = false;
+        std::vector<Tree> work;
+        work.swap(fPendingDelayWrites);
+        for (Tree e : work) {
+            if (reachesUnstoredRecMember(e)) {
+                fPendingDelayWrites.push_back(e);
+            } else {
+                CS(e);  // emits the computation and, through the cache path,
+                        // the write into the pre-allocated line
+                progress = true;
+            }
+        }
+    }
+}
+
+/**
+ * Does this expression, compiled now, read the CURRENT value of a recursive
+ * member whose store has not been emitted yet ? A delay sitting DIRECTLY on
+ * a projection is a read of past state, hence safe ; a delayed compound is
+ * computed at the current tick (only its result is shifted), so the walk
+ * descends into it -- its own line write would be triggered too.
+ */
+bool InstructionsCompiler::reachesUnstoredRecMember(Tree t)
+{
+    std::set<Tree>    seen;
+    std::vector<Tree> work{t};
+    while (!work.empty()) {
+        Tree n = work.back();
+        work.pop_back();
+        if (!seen.insert(n).second) {
+            continue;
+        }
+        int  i;
+        Tree x, y;
+        if (isProj(n, &i, x)) {
+            if (fUnstoredRecMembers.count(n)) {
+                return true;
+            }
+            continue;
+        }
+        if (isSigDelay(n, x, y) && isPastProjRead(x, y)) {
+            work.push_back(y);  // the amount only : the projection read is
+                                // past state (constant or interval-typed
+                                // delay >= 1 ; a variable delay that may
+                                // be 0 was taken for an instantaneous
+                                // read, deferring a line that its reader
+                                // then read at delay 0 before the write :
+                                // greyhole, a modulated fdelay4 into an
+                                // sdelay)
+            continue;
+        }
+        if (tvec fir; isSigFIR(n, fir)) {
+            // the coefficients are read now ; a projection source with a null c0 only in
+            // the past, as by a delay >= 1 (the FIR of a fractional delay in a feedback :
+            // greyhole again)
+            for (size_t k = 1; k < fir.size(); k++) {
+                work.push_back(fir[k]);
+            }
+            int  i;
+            Tree g;
+            if (!(isProj(fir[0], &i, g) && isZero(fir[1]))) {
+                work.push_back(fir[0]);
+            }
+            continue;
+        }
+        for (int k = 0; k < n->arity(); k++) {
+            work.push_back(n->branch(k));
+        }
+    }
+    return false;
 }
 
 /*****************************************************************************
@@ -1956,8 +2823,9 @@ ValueInst* InstructionsCompiler::generatePrefix(Tree sig, Tree x, Tree e)
     }
     */
 
-    pushComputeDSPMethod(
-        IB::genControlInst(getConditionCode(sig), IB::genStoreStructVar(vperm, CS(e))));
+    ValueInst* cond = getConditionCode(sig);
+    ValueInst* ve   = CS(e);
+    pushComputeDSPMethod(IB::genControlInst(cond, IB::genStoreStructVar(vperm, ve)));
     return IB::genLoadStackVar(vtemp);
 }
 
@@ -2024,7 +2892,7 @@ ValueInst* InstructionsCompiler::generateSelect2Aux(Tree sig, Tree s1, Tree s2, 
 
 ValueInst* InstructionsCompiler::generateXtended(Tree sig)
 {
-    xtended*       p = (xtended*)getUserData(sig);
+    xtendedCodegen* p = static_cast<xtendedCodegen*>((xtended*)sigXtendedData(sig));
     Values         args;
     vector<::Type> types;
 
@@ -2033,12 +2901,75 @@ ValueInst* InstructionsCompiler::generateXtended(Tree sig)
         types.push_back(getCertifiedSigType(sig->branch(i)));
     }
 
-    ValueInst* res = p->generateCode(fContainer, args, getCertifiedSigType(sig), types);
+    if (isSettlingCall(sig) && gGlobal->optionApplies(global::ScopedOption::kCallMemo)) {
+        return generateMemoCall(sig, p, args, types);
+    }
+
+    xtendedCodegen::CallSite site(isPairedCall(sig));
+    ValueInst*               res = p->generateCode(fContainer, args, getCertifiedSigType(sig), types);
     if (p->needCache()) {
         return generateCacheCode(sig, res);
     } else {
         return res;
     }
+}
+
+/**
+ * A costly call whose arguments settle (isSettlingCall, computeForm.hh), in C and C++ : its arguments
+ * that are not constants in temporaries, the last ones and the value in fields, called again only when an argument
+ * changed, compared bit for bit (faustdiff), or before the first call after instanceClear :
+ *
+ *   fTemp = x ;
+ *   if (iMemoOk == 0 || faustdiff(fTemp, fMemoA)) { fMemoA = fTemp ; fMemoV = f(fTemp) ; iMemoOk = 1 ; }
+ *
+ * The same value as the call, f being a pure function of its arguments.
+ */
+ValueInst* InstructionsCompiler::generateMemoCall(Tree sig, xtendedCodegen* p, Values& args,
+                                                  vector<::Type>& types)
+{
+    const string k    = gGlobal->getFreshID("Memo");
+    const string ok   = subst("i$0Ok", k);
+    const string val  = subst("f$0V", k);
+    BasicTyped*  rtyp = genFloatType(getCertifiedSigType(sig));
+    pushDeclare(IB::genDecStructVar(ok, IB::genBasicTyped(Typed::kInt32)));
+    pushClearMethod(IB::genStoreStructVar(ok, IB::genInt32NumInst(0)));
+    pushDeclare(IB::genDecStructVar(val, rtyp));
+    pushClearMethod(IB::genStoreStructVar(val, IB::genTypedZero(rtyp)));
+    const string suffix = (gGlobal->gFloatSize == 1) ? "f" : (gGlobal->gFloatSize == 3) ? "l" : "";
+    ValueInst*   cond   = IB::genBinopInst(kEQ, IB::genLoadStructVar(ok), IB::genInt32NumInst(0));
+    BlockInst*   block  = IB::genBlockInst();
+    Values       targs;
+    size_t       i = 0;
+    for (ValueInst* a : args) {
+        if (types[i]->variability() == kKonst) {
+            // a constant : passed as it is, never compared
+            targs.push_back(a);
+            i++;
+            continue;
+        }
+        const bool   isInt = types[i]->nature() == kInt;
+        BasicTyped*  atyp  = isInt ? IB::genBasicTyped(Typed::kInt32) : genFloatType(types[i]);
+        const string last  = subst("$0$1A$2", isInt ? "i" : "f", k, T(int(i)));
+        const string temp  = subst("$0$1", isInt ? "i" : "f", gGlobal->getFreshID("Temp"));
+        pushDeclare(IB::genDecStructVar(last, atyp));
+        pushClearMethod(IB::genStoreStructVar(last, IB::genTypedZero(atyp)));
+        pushComputeDSPMethod(IB::genDecStackVar(temp, atyp, a));
+        std::vector<Typed::VarType> dtypes = {atyp->getType(), atyp->getType()};
+        Values                      dargs;
+        dargs.push_back(IB::genLoadStackVar(temp));
+        dargs.push_back(IB::genLoadStructVar(last));
+        ValueInst* diff = fContainer->pushFunction(isInt ? "faustdiffi" : "faustdiff" + suffix, Typed::kInt32, dtypes, dargs);
+        cond = IB::genBinopInst(kOR, cond, diff);
+        block->pushBackInst(IB::genStoreStructVar(last, IB::genLoadStackVar(temp)));
+        targs.push_back(IB::genLoadStackVar(temp));
+        i++;
+    }
+    xtendedCodegen::fNeedMemoHelpers = true;
+    xtendedCodegen::CallSite site(isPairedCall(sig));
+    block->pushBackInst(IB::genStoreStructVar(val, p->generateCode(fContainer, targs, getCertifiedSigType(sig), types)));
+    block->pushBackInst(IB::genStoreStructVar(ok, IB::genInt32NumInst(1)));
+    pushComputeDSPMethod(IB::genControlInst(getConditionCode(sig), IB::genIfInst(cond, block)));
+    return generateCacheCode(sig, IB::genLoadStructVar(val));
 }
 
 /*****************************************************************************
@@ -2063,27 +2994,530 @@ ValueInst* InstructionsCompiler::generateXtended(Tree sig)
  * Generate code for accessing a delayed signal. The generated code depend of
  * the maximum delay attached to exp.
  */
+/**
+ * The name of the delay line of exp, read in the past : a line whose write is deferred
+ * keeps its name, a line that cannot be written yet is reserved (decoupled write, see
+ * generateDelayAccess), otherwise exp is compiled. immediate is the value of exp when it
+ * has no line (mxd == 0), nullptr otherwise.
+ */
+std::string InstructionsCompiler::delayLineName(Tree exp, int mxd, const char* prefix, ValueInst*& immediate)
+{
+    string vname;
+    immediate = nullptr;
+    if (std::find(fPendingDelayWrites.begin(), fPendingDelayWrites.end(), exp) !=
+        fPendingDelayWrites.end()) {
+        getVectorNameProperty(exp, vname);
+    } else if (!getVectorNameProperty(exp, vname) && mxd > 0 && !fUnstoredRecMembers.empty() &&
+               reachesUnstoredRecMember(exp)) {
+        BasicTyped* ctype;
+        getTypedNames(getCertifiedSigType(exp), prefix, ctype, vname);
+        setVectorNameProperty(exp, vname);
+        fPendingDelayWrites.push_back(exp);
+    } else {
+        ValueInst* code = CS(exp);
+        if (!getVectorNameProperty(exp, vname)) {
+            faustassert(mxd == 0);
+            immediate = code;
+        }
+    }
+    return vname;
+}
+
+/**
+ * exp@delay for a FIR tap, delay a constant : the read of the delay line, never cached on
+ * the FIR node (the tap is not a node)
+ */
+ValueInst* InstructionsCompiler::generateTapAccess(Tree exp, int delay)
+{
+    // a source with a line is read in its line, at delay 0 too (a recursive projection
+    // read at delay 0 is its stored value, not its definition)
+    int        mxd = fOccMarkup->retrieve(exp)->getMaxDelay();
+    ValueInst* immediate;
+    string     vname = delayLineName(exp, mxd, "Vec", immediate);
+    if (immediate != nullptr) {
+        faustassert(delay == 0);
+        return immediate;
+    }
+    if (mxd == 0) {
+        return IB::genLoadStackVar(vname);
+    }
+    return lineRead(vname, mxd, delay);
+}
+
+/**
+ * The sample delay ago of the line vname of maximum delay mxd (the structure
+ * generateDelayLine gives it), the index never cached
+ */
+ValueInst* InstructionsCompiler::lineRead(const string& vname, int mxd, int delay)
+{
+    faustassert(mxd >= delay);
+    if (mxd < gGlobal->gMaxCopyDelay) {
+        return IB::genLoadArrayStructVar(vname, IB::genInt32NumInst(delay));
+    } else if (mxd < gGlobal->gMaskDelayLineThreshold) {
+        int N = pow2limit(mxd + 1);
+        ensureIotaCode();
+        FIRIndex index = (FIRIndex(IB::genLoadStructVar(fCurrentIOTA)) - delay) & FIRIndex(N - 1);
+        return IB::genLoadArrayStructVar(vname, index);
+    } else {
+        string   ridx_name = gGlobal->getFreshID(vname + "_ridx_tmp");
+        FIRIndex widx1     = FIRIndex(IB::genLoadStructVar(vname + "_widx"));
+        pushComputeDSPMethod(IB::genDecStackVar(ridx_name, Typed::kInt32, widx1 - delay));
+        FIRIndex ridx1 = FIRIndex(IB::genLoadStackVar(ridx_name));
+        FIRIndex ridx2 = FIRIndex(IB::genSelect2Inst(ridx1 < 0, ridx1 + FIRIndex(mxd + 1), ridx1));
+        return IB::genLoadArrayStructVar(vname, ridx2);
+    }
+}
+
+/**
+ * IIR[x, c1, ...] : y = x + c1*y@1 + ..., the node reading its own past in its own line.
+ * The line is named first, the chain of the definition (the association of its interval :
+ * x, then the taps from the first delay to the last, a neg(c) or -1 coefficient
+ * subtracted) reads it, and the line is written with the result.
+ */
+/**
+ * 3f.5 : whether the code of an IIR may take in the taps of its FIR input, besides the mark
+ * of the computation form (fusedFirInput) : the FIR occurs once, at delay 0, in one context
+ * and under one condition (its occurrences and its sharing), and its code, when the
+ * schedule compiled it before the IIR, was not stored in a variable or a line
+ * (fStoredFirs) : an expression compiled in line and never read is no code. A FIR stored or
+ * read elsewhere is computed once, and the IIR reads it.
+ */
+bool InstructionsCompiler::fusableFirInput(Tree fir)
+{
+    Occurrences* o = fOccMarkup ? fOccMarkup->retrieve(fir) : nullptr;
+    return o != nullptr && !o->hasMultiOccurrences() && o->getMaxDelay() == 0 &&
+           getSharingCount(fir, fSharingKey) <= 1 && fStoredFirs.count(fir) == 0;
+}
+
+ValueInst* InstructionsCompiler::generateIIR(Tree sig, const tvec& iir)
+{
+    faustassert(iir.size() > 1);
+    int mxd = fOccMarkup->retrieve(sig)->getMaxDelay();
+    faustassert(mxd >= int(iir.size()) - 1);
+    BasicTyped* ctype;
+    string      vname;
+    if (getVectorNameProperty(sig, vname)) {
+        // the line was reserved by a deferred delay access (decoupled write)
+        ::Type t = getCertifiedSigType(sig);
+        ctype    = (t->nature() == kInt) ? IB::genBasicTyped(Typed::kInt32) : genFloatType(t);
+    } else {
+        getTypedNames(getCertifiedSigType(sig), "IIR", ctype, vname);
+        setVectorNameProperty(sig, vname);
+    }
+    // the layout of the filters (sumLayout.hh, emitIIR)
+    struct Ops {
+        InstructionsCompiler* fC;
+        const tvec&           fIIR;
+        const string&         fName;
+        int                   fMxd;
+        bool                  real;
+        bool       fixed(Tree) { return true; }
+        ValueInst* input() { return fC->CS(fIIR[0]); }
+        ValueInst* self(int d) { return fC->lineRead(fName, fMxd, d); }
+        ValueInst* tap(int) { faustassert(false); return nullptr; }
+        ValueInst* firTap(int d)
+        {
+            tvec fir;
+            isSigFIR(fIIR[0], fir);
+            return fC->generateTapAccess(fir[0], d);
+        }
+        bool       fusable(Tree f) { return fC->fusableFirInput(f); }
+        ValueInst* coef(Tree c, bool negated) { return negated ? fC->operandAtRate(c) : fC->CS(c); }
+        ValueInst* mul(ValueInst* a, ValueInst* b) { return IB::genBinopInst(kMul, a, b); }
+        ValueInst* add(ValueInst* a, ValueInst* b) { return IB::genBinopInst(kAdd, a, b); }
+        ValueInst* sub(ValueInst* a, ValueInst* b) { return IB::genBinopInst(kSub, a, b); }
+        ValueInst* neg(ValueInst* a) { return IB::genNeg(a, true); }
+        ValueInst* negAdd(ValueInst* a, ValueInst* b) { return IB::genNeg(IB::genBinopInst(kAdd, a, b), true); }
+        ValueInst* zero() { return IB::genRealNumInst(itfloat(), 0.0); }
+    } ops{this, iir, vname, mxd, getCertifiedSigType(sig)->nature() == kReal};
+    return writeIIRLine(sig, emitIIR<ValueInst*>(sig, iir, ops), ctype, vname, mxd);
+}
+
+/**
+ * IRM(x; p) = y, y = mix(p, x, y').
+ * - The weighted sum c * x + p * y', c = 1 - p computed from p rounded, at the rate of p,
+ *   c * x at the rate of x and p : when the source wrote the pole (si.smooth), and when the
+ *   normal form wrote it 1 - w (irmInputWeight) with a target and a pole slower than the
+ *   sample, unless the node reaches a decision. One product and one sum per sample for a
+ *   slow target ; for p in [1/2, 1], 1 - p is exact and the static gain is 1.
+ * - In single precision, the same smoothers written by their error e = y - x (C, C++) :
+ *   the jump of x added to the error once per block, e = p * e' and y = x + e per sample,
+ *   one product and one sum as well ; the output reaches x, where the weighted sum stops
+ *   up to ulp(x) / (2 (1 - p)) short of it (irmErrorForm.hh).
+ * - The interpolation from the state, y' + w * (x - y'), w exact (the state of a TPT
+ *   filter, s + 2g (x - s)) : for a pole written 1 - w at the sample rate, or when the
+ *   node reaches a decision (decisionCone.hh, with the discontinuities) : its fixed point is
+ *   exactly x, and bela/granulator's speed drives the comparisons that start its grains.
+ *   The weighted sum with w exact and 1 - w rounded apart, the old form, missed x (a grain
+ *   one sample late).
+ * An interpolation chosen by the interval of p, from x when p may be below 1/2, cancelled x
+ * against y' for a slow smoother of an audio signal (an.resonator, in float, 12 times the
+ * error of the source). The interval of the node bounds every form (Irm). The value is
+ * stored in the node's line, read back at delay 1. In the forms written out by the
+ * computation form (lowerComposites.hh), (1 - p) * x and w are operands of the node : only
+ * under -fx are they computed here.
+ */
+ValueInst* InstructionsCompiler::generateIRM(Tree sig, Tree x, Tree p, IrmForm form)
+{
+    if (form == IrmForm::kError) {
+        return generateIRMError(sig, x, p);
+    }
+    int mxd = fOccMarkup->retrieve(sig)->getMaxDelay();
+    faustassert(mxd >= 1);
+    BasicTyped* ctype;
+    string      vname;
+    if (getVectorNameProperty(sig, vname)) {
+        ctype = genFloatType(getCertifiedSigType(sig));
+    } else {
+        getTypedNames(getCertifiedSigType(sig), "IRM", ctype, vname);
+        setVectorNameProperty(sig, vname);
+    }
+    Tree       w = irmInputWeight(p);
+    ValueInst* code;
+    ValueInst* prev = lineRead(vname, mxd, 1);
+    ValueInst* vx   = compoundOperand(x);
+    const int  vr   = std::max(getCertifiedSigType(x)->variability(), getCertifiedSigType(p)->variability());
+    if (form == IrmForm::kWeightedInput) {
+        // x the weighted input (1 - p) * x, a node of the computation form
+        code = IB::genBinopInst(kAdd, vx, IB::genBinopInst(kMul, compoundOperand(p), prev));
+    } else if (form == IrmForm::kFromStateWeight) {
+        // p the weight, a node of the computation form
+        ValueInst* d = IB::genBinopInst(kSub, vx, prev);
+        ValueInst* m = IB::genBinopInst(kMul, compoundOperand(p), d);
+        code         = IB::genBinopInst(kAdd, lineRead(vname, mxd, 1), m);
+    } else if (form == IrmForm::kWeighted) {
+        const int  vrp = getCertifiedSigType(p)->variability();
+        ValueInst* vw  = IB::genBinopInst(kSub, IB::genRealNumInst(itfloat(), 1.0), compoundOperand(p));
+        if (vrp != kSamp) {
+            vw = compoundSlowStore(vrp, vw);  // 1 - p at the rate of p
+        }
+        ValueInst* wx = IB::genBinopInst(kMul, vw, vx);
+        if (vr != kSamp) {
+            wx = compoundSlowStore(vr, wx);  // (1 - p) * x at the rate of x and p
+        }
+        ValueInst* vp = compoundOperand(p);
+        code          = IB::genBinopInst(kAdd, wx, IB::genBinopInst(kMul, vp, prev));
+    } else if (form == IrmForm::kFromX) {
+        ValueInst* d = IB::genBinopInst(kSub, prev, vx);
+        code         = IB::genBinopInst(kAdd, vx, IB::genBinopInst(kMul, compoundOperand(p), d));
+    } else {
+        ValueInst* vw;
+        if (w) {
+            vw = compoundOperand(w);
+        } else {
+            const int vrp = getCertifiedSigType(p)->variability();
+            vw            = IB::genBinopInst(kSub, IB::genRealNumInst(itfloat(), 1.0), compoundOperand(p));
+            if (vrp != kSamp) {
+                vw = compoundSlowStore(vrp, vw);  // 1 - p at the rate of p
+            }
+        }
+        ValueInst* d = IB::genBinopInst(kSub, vx, prev);
+        code         = IB::genBinopInst(kAdd, lineRead(vname, mxd, 1), IB::genBinopInst(kMul, vw, d));
+    }
+    ValueInst* res = writeIIRLine(sig, code, ctype, vname, mxd);
+    if (fInCone) {
+        // the settled regime : the state just written against the past one (a copied line)
+        addConeTest(IB::genLoadArrayStructVar(vname, IB::genInt32NumInst(0)),
+                    IB::genLoadArrayStructVar(vname, IB::genInt32NumInst(1)), ctype->getType());
+    }
+    return res;
+}
+
+/**
+ * IRM(x; p) written by its error (irmErrorForm.hh). The error e = y - x and the previous x are
+ * fields of their own. Once per block, where x is constant : e = e + (x' - x), x' = x, and an
+ * error that x + e no longer moves, or below the smallest normal float, set to 0. Per sample,
+ * e = p * e in a local copy of the field, loaded before the loop and stored after it (the
+ * stores of the loop to the lines of the program would otherwise reload the field at every
+ * sample), and y = x + e, bounded on a side the certificate does not cover for this form. The
+ * node does not read its own past : it has a line only when a delay reads it.
+ */
+ValueInst* InstructionsCompiler::generateIRMError(Tree sig, Tree x, Tree p)
+{
+    IrmErrorBounds b;
+    irmErrorBounds(sig, x, p, b);
+    BasicTyped*  rtype = IB::genBasicTyped(itfloat());
+    const string ename = subst("f$0", gGlobal->getFreshID("IRMe"));
+    const string xname = subst("f$0", gGlobal->getFreshID("IRMx"));
+    const string lname = ename + "Loop";
+    auto         real  = [](double v) { return IB::genRealNumInst(itfloat(), v); };
+    for (const string& n : {ename, xname}) {
+        pushDeclare(IB::genDecStructVar(n, rtype));
+        pushClearMethod(IB::genStoreStructVar(n, real(0.0)));
+    }
+    ValueInst* vx   = compoundOperand(x);
+    ValueInst* jump = IB::genBinopInst(kSub, IB::genLoadStructVar(xname), vx);
+    pushComputeBlockMethod(IB::genStoreStructVar(ename, IB::genBinopInst(kAdd, IB::genLoadStructVar(ename), jump)));
+    pushComputeBlockMethod(IB::genStoreStructVar(xname, vx));
+    const double tiny    = std::numeric_limits<float>::min();
+    ValueInst*   settled = IB::genBinopInst(kEQ, IB::genBinopInst(kAdd, vx, IB::genLoadStructVar(ename)), vx);
+    ValueInst*   above   = IB::genBinopInst(kGT, IB::genLoadStructVar(ename), real(-tiny));
+    ValueInst*   below   = IB::genBinopInst(kLT, IB::genLoadStructVar(ename), real(tiny));
+    ValueInst*   flush   = IB::genBinopInst(kOR, settled, IB::genBinopInst(kAND, above, below));
+    pushComputeBlockMethod(
+        IB::genStoreStructVar(ename, IB::genSelect2Inst(flush, real(0.0), IB::genLoadStructVar(ename))));
+    ValueInst* vp  = compoundOperand(p);
+    ValueInst* ccs = getConditionCode(sig);
+    if (gGlobal->gVectorSwitch) {
+        // around each loop of the vector code
+        pushPreComputeDSPMethod(IB::genDecStackVar(lname, rtype, IB::genLoadStructVar(ename)));
+        pushPostComputeDSPMethod(IB::genStoreStructVar(ename, IB::genLoadStackVar(lname)));
+    } else {
+        // before and after the sample loop (the pre and post code of a scalar loop are in its body)
+        pushComputeBlockMethod(IB::genDecStackVar(lname, rtype, IB::genLoadStructVar(ename)));
+        fContainer->pushPostComputeBlockMethod(IB::genStoreStructVar(ename, IB::genLoadStackVar(lname)));
+    }
+    if (fInCone) {
+        // the settled regime : the update in place runs in the loop only, and the error is settled
+        // when the update leaves it as it is
+        BasicCloneVisitor cloner;
+        fConeUpdates->pushBackInst(
+            IB::genStoreStackVar(lname, IB::genBinopInst(kMul, vp, IB::genLoadStackVar(lname))));
+        addConeTest(IB::genBinopInst(kMul, vp->clone(&cloner), IB::genLoadStackVar(lname)), IB::genLoadStackVar(lname),
+                    rtype->getType());
+    } else {
+        pushComputeDSPMethod(IB::genControlInst(
+            ccs, IB::genStoreStackVar(lname, IB::genBinopInst(kMul, vp, IB::genLoadStackVar(lname)))));
+    }
+    ValueInst* code = IB::genBinopInst(kAdd, vx, IB::genLoadStackVar(lname));
+    if (b.clampLo || b.clampHi) {
+        const string t = subst("f$0", gGlobal->getFreshID("Temp"));
+        pushComputeDSPMethod(IB::genDecStackVar(t, rtype, code));
+        ValueInst* v = IB::genLoadStackVar(t);
+        if (b.clampHi) {
+            v = IB::genSelect2Inst(IB::genBinopInst(kGT, IB::genLoadStackVar(t), real(b.hi)), real(b.hi), v);
+        }
+        if (b.clampLo) {
+            v = IB::genSelect2Inst(IB::genBinopInst(kLT, IB::genLoadStackVar(t), real(b.lo)), real(b.lo), v);
+        }
+        code = v;
+    }
+    const int mxd = fOccMarkup->retrieve(sig)->getMaxDelay();
+    if (mxd == 0) {
+        return generateCacheCode(sig, code);
+    }
+    BasicTyped* ctype;
+    string      vname;
+    if (getVectorNameProperty(sig, vname)) {
+        ctype = genFloatType(getCertifiedSigType(sig));
+    } else {
+        getTypedNames(getCertifiedSigType(sig), "IRM", ctype, vname);
+    }
+    return writeIIRLine(sig, code, ctype, vname, mxd);
+}
+
+/**
+ * Bpf(x; t1, ..., tn; r0, ..., rn) : the chain of comparisons of ba.bpf, x computed once,
+ * x < t1 ? r0 : (x < t2 ? r1 : ... rn) ; the regions are computed as the branches of a
+ * select2.
+ */
+ValueInst* InstructionsCompiler::generateBpf(Tree sig)
+{
+    Tree x;
+    tvec t, r;
+    isSigBpf(sig, x, t, r);
+    if (BpfTable tb; gGlobal->gMemoryManager < 1 && !gGlobal->gWaveformInDSP && bpfTableOf(sig, tb)) {
+        return generateBpfTable(sig, x, tb);
+    }
+    std::vector<ValueInst*> vt, vr;
+    for (Tree ti : t) vt.push_back(CS(ti));
+    for (Tree ri : r) vr.push_back(CS(ri));
+    ValueInst* acc = vr.back();
+    for (size_t i = t.size(); i-- > 0;) {
+        ValueInst* vx   = compoundOperand(x);
+        ValueInst* cond = IB::genBinopInst(kLT, vx, vt[i]);
+        acc             = IB::genSelect2Inst(cond, vr[i], acc);
+    }
+    return generateCacheCode(sig, acc);
+}
+
+/**
+ * Bpf by its table of cells (bpf_table.hh) : constant static arrays, the region of x in
+ * constant time, then a[r] + b[r] * (xc - c[r]). The comparisons are selects of 1 or 0,
+ * whatever the backend's type of a comparison.
+ */
+ValueInst* InstructionsCompiler::generateBpfTable(Tree sig, Tree x, const BpfTable& tb)
+{
+    const Typed::VarType rtype = itfloat();
+    auto declareReals = [&](const std::vector<double>& v) {
+        const string name = subst("$0Bpf$1", fContainer->getClassName(), gGlobal->getFreshID("f"));
+        ValueInst*   arr  = IB::genArrayNumInst(rtype, int(v.size()));
+        if (rtype == Typed::kFloat) {
+            FloatArrayNumInst* fa = dynamic_cast<FloatArrayNumInst*>(arr);
+            faustassert(fa);
+            for (size_t k = 0; k < v.size(); k++) fa->setValue(int(k), float(v[k]));
+        } else {
+            DoubleArrayNumInst* da = dynamic_cast<DoubleArrayNumInst*>(arr);
+            faustassert(da);
+            for (size_t k = 0; k < v.size(); k++) da->setValue(int(k), v[k]);
+        }
+        pushGlobalDeclare(IB::genDecConstStaticStructVar(name, IB::genArrayTyped(rtype, int(v.size())), arr));
+        return name;
+    };
+    auto declareInts = [&](const std::vector<int>& v) {
+        const string       name = subst("$0Bpf$1", fContainer->getClassName(), gGlobal->getFreshID("i"));
+        Int32ArrayNumInst* ia   = dynamic_cast<Int32ArrayNumInst*>(IB::genArrayNumInst(Typed::kInt32, int(v.size())));
+        faustassert(ia);
+        for (size_t k = 0; k < v.size(); k++) ia->setValue(int(k), v[k]);
+        pushGlobalDeclare(IB::genDecConstStaticStructVar(name, IB::genArrayTyped(Typed::kInt32, int(v.size())), ia));
+        return name;
+    };
+    const string lo = declareReals(tb.lo), hi = declareReals(tb.hi);
+    const string a = declareReals(tb.a), b = declareReals(tb.b), c = declareReals(tb.c);
+    const string cell = declareInts(tb.cell);
+    const string use  = tb.u ? declareInts(tb.useU) : string();
+
+    BasicTyped* ftype = IB::genBasicTyped(rtype);
+    BasicTyped* itype = IB::genInt32Typed();
+    auto real   = [&](double v) { return IB::genRealNumInst(rtype, v); };
+    auto intv   = [&](int v) { return IB::genInt32NumInst(v); };
+    auto stackR = [&](const string& prefix, ValueInst* v) {
+        const string n = gGlobal->getFreshID(prefix);
+        pushComputeDSPMethod(IB::genDecStackVar(n, ftype, v));
+        return n;
+    };
+    auto stackI = [&](const string& prefix, ValueInst* v) {
+        const string n = gGlobal->getFreshID(prefix);
+        pushComputeDSPMethod(IB::genDecStackVar(n, itype, v));
+        return n;
+    };
+    auto loadR  = [&](const string& n) { return IB::genLoadStackVar(n); };
+    auto loadI  = [&](const string& n) { return IB::genLoadStackVar(n); };
+    auto one0   = [&](ValueInst* cond) { return IB::genSelect2Inst(cond, intv(1), intv(0)); };
+    auto lt     = [&](ValueInst* p, ValueInst* q) { return IB::genBinopInst(kLT, p, q); };
+    auto ge     = [&](ValueInst* p, ValueInst* q) { return IB::genBinopInst(kGE, p, q); };
+
+    // xc : x inside [t1, tn[, t1 outside or NaN (a finite value for the conversion below)
+    const string xs = stackR("fBpfS", compoundOperand(x));
+    const string xc = stackR("fBpfX", IB::genSelect2Inst(lt(loadR(xs), real(tb.t1)), real(tb.t1),
+                                                         IB::genSelect2Inst(lt(loadR(xs), real(tb.tn)), loadR(xs), real(tb.t1))));
+    // k : the cell, bounded by an integer test
+    ValueInst*   kf = IB::genBinopInst(kMul, IB::genBinopInst(kSub, loadR(xc), real(tb.t1)), real(tb.invh));
+    const string k0 = stackI("iBpfK", IB::genCastInst(kf, itype));
+    const string k1 = stackI("iBpfK", IB::genSelect2Inst(lt(loadI(k0), intv(tb.K)), loadI(k0), intv(tb.K - 1)));
+    // r : the region of the cell, corrected by the thresholds (twice up, once down)
+    const string r0 = stackI("iBpfR", IB::genLoadArrayStaticStructVar(cell, loadI(k1)));
+    const string r1 = stackI("iBpfR", IB::genBinopInst(kAdd, loadI(r0), one0(ge(loadR(xc), IB::genLoadArrayStaticStructVar(hi, loadI(r0))))));
+    const string r2 = stackI("iBpfR", IB::genBinopInst(kAdd, loadI(r1), one0(ge(loadR(xc), IB::genLoadArrayStaticStructVar(hi, loadI(r1))))));
+    const string r3 = stackI("iBpfR", IB::genBinopInst(kSub, loadI(r2), one0(lt(loadR(xc), IB::genLoadArrayStaticStructVar(lo, loadI(r2))))));
+    const string r  = stackI("iBpfR", IB::genSelect2Inst(lt(loadR(xs), real(tb.t1)), intv(0),
+                                                         IB::genSelect2Inst(lt(loadR(xs), real(tb.tn)), loadI(r3), intv(tb.n))));
+    // the variable of the region : x, or u inside [t1, tn[ (0 outside)
+    ValueInst* var = loadR(xc);
+    if (tb.u) {
+        const string uc = stackR("fBpfU", IB::genSelect2Inst(lt(loadR(xs), real(tb.t1)), real(0),
+                                                             IB::genSelect2Inst(lt(loadR(xs), real(tb.tn)), compoundOperand(tb.u), real(0))));
+        var = IB::genSelect2Inst(IB::genBinopInst(kNE, IB::genLoadArrayStaticStructVar(use, loadI(r)), intv(0)), loadR(uc), loadR(xc));
+    }
+    ValueInst* d = IB::genBinopInst(kSub, var, IB::genLoadArrayStaticStructVar(c, loadI(r)));
+    ValueInst* p = IB::genBinopInst(kMul, IB::genLoadArrayStaticStructVar(b, loadI(r)), d);
+    // the value in a variable : the text printers write a sum nested on the right without
+    // parentheses (y + (a + p) would become (y + a) + p in C) ; stored, it is a + p whatever
+    // adds it
+    ValueInst* v = IB::genBinopInst(kAdd, IB::genLoadArrayStaticStructVar(a, loadI(r)), p);
+    return setCompiledExpression(sig, generateVariableStore(sig, v));
+}
+
+/**
+ * The value of an IIR, stored once in a variable : the line and the readers read it
+ */
+ValueInst* InstructionsCompiler::writeIIRLine(Tree sig, ValueInst* exp, BasicTyped* ctype, const string& vname, int mxd)
+{
+    ValueInst* v = generateVariableStore(sig, exp);
+    return generateDelayVec(sig, v, ctype, vname, mxd);
+}
+
+/**
+ * FIR[x, c0, c1, ...] : the chain of the definition, the association of its interval, the
+ * taps c[k] * x@k from the first delay to the last, the null coefficients left out. A real
+ * FIR whose first tap is negative and the second positive starts with the second (-a + b
+ * and b - a are the same value, bit for bit) ; a first tap of coefficient -1 is a negation,
+ * not a product by -1.
+ */
+ValueInst* InstructionsCompiler::generateFIR(Tree sig, const tvec& fir)
+{
+    // the layout of the filters (sumLayout.hh, emitFIR)
+    struct Ops {
+        InstructionsCompiler* fC;
+        Tree                  fX;
+        bool                  real;
+        bool       fixed(Tree) { return true; }
+        ValueInst* input() { faustassert(false); return nullptr; }
+        ValueInst* self(int) { faustassert(false); return nullptr; }
+        ValueInst* tap(int d) { return fC->generateTapAccess(fX, d); }
+        ValueInst* firTap(int) { faustassert(false); return nullptr; }
+        bool       fusable(Tree) { return false; }
+        ValueInst* coef(Tree c, bool negated) { return negated ? fC->operandAtRate(c) : fC->CS(c); }
+        ValueInst* mul(ValueInst* a, ValueInst* b) { return IB::genBinopInst(kMul, a, b); }
+        ValueInst* add(ValueInst* a, ValueInst* b) { return IB::genBinopInst(kAdd, a, b); }
+        ValueInst* sub(ValueInst* a, ValueInst* b) { return IB::genBinopInst(kSub, a, b); }
+        ValueInst* neg(ValueInst* a) { return IB::genNeg(a, true); }
+        ValueInst* negAdd(ValueInst* a, ValueInst* b) { return IB::genNeg(IB::genBinopInst(kAdd, a, b), true); }
+        ValueInst* zero()
+        {
+            return real ? static_cast<ValueInst*>(IB::genRealNumInst(itfloat(), 0.0))
+                        : static_cast<ValueInst*>(IB::genInt32NumInst(0));
+        }
+    } ops{this, fir[0], getCertifiedSigType(sig)->nature() == kReal};
+    ValueInst* acc = emitFIR<ValueInst*>(sig, fir, ops);
+    ValueInst* r = generateCacheCode(sig, acc);
+    if (r != acc) {
+        fStoredFirs.insert(sig);  // stored : an IIR reading it does not fuse it (fusableFirInput)
+    }
+    return r;
+}
+
 ValueInst* InstructionsCompiler::generateDelayAccess(Tree sig, Tree exp, Tree delay)
 {
-    ValueInst* code = CS(exp);  // Ensure exp is compiled to have a vector name
-    int        mxd  = fOccMarkup->retrieve(exp)->getMaxDelay();
-    string     vname;
+    int    mxd = fOccMarkup->retrieve(exp)->getMaxDelay();
+    string vname;
 
-    if (!getVectorNameProperty(exp, vname)) {
+    if (std::find(fPendingDelayWrites.begin(), fPendingDelayWrites.end(), exp) !=
+        fPendingDelayWrites.end()) {
+        // A further access to a line whose write is still deferred : the
+        // name is known, nothing is compiled here. Without this test the
+        // second access (a member reading s@n and s@n+1) found the name
+        // set, took the eager branch below and emitted the write before
+        // the member's store -- the very read-one-sample-late the deferral
+        // exists to prevent (witness : a lowpass in the feedback of a
+        // delay, fdnrev0 and greyhole in faustlibraries).
+        getVectorNameProperty(exp, vname);
+    } else if (!getVectorNameProperty(exp, vname) && mxd > 0 && !fUnstoredRecMembers.empty() &&
+               reachesUnstoredRecMember(exp)) {
+        // DECOUPLED LINE WRITE. Compiling exp right here would emit its line
+        // write before the store of a recursive member it reads at the
+        // current tick, making that read one sample late (shape : a member
+        // definition d = f(d@1, s@n) where s reads d instantaneously).
+        // Allocate the line name only ; the computation and the write are
+        // deferred until every member exp reads has been stored -- see
+        // generateRec and flushPendingDelayWrites. The accesses below only
+        // need the name and mxd, and always target past slots : a delay-0
+        // access cannot reach this state, because the member emission order
+        // guarantees its referee is already stored.
+        BasicTyped* ctype;
+        getTypedNames(getCertifiedSigType(exp), "Vec", ctype, vname);
+        setVectorNameProperty(exp, vname);
+        fPendingDelayWrites.push_back(exp);
+    } else {
+        ValueInst* code = CS(exp);  // Ensure exp is compiled to have a vector name
+
+        if (!getVectorNameProperty(exp, vname)) {
+            if (mxd == 0) {
+                // cerr << "it is a pure zero delay : " << code << endl;
+                return code;
+            } else {
+                cerr << "ASSERT : no vector name for : " << ppsig(exp, MAX_ERROR_SIZE) << endl;
+                faustassert(false);
+            }
+        }
+
         if (mxd == 0) {
-            // cerr << "it is a pure zero delay : " << code << endl;
-            return code;
-        } else {
-            cerr << "ASSERT : no vector name for : " << ppsig(exp, MAX_ERROR_SIZE) << endl;
-            faustassert(false);
+            // not a real vector name but a scalar name
+            return IB::genLoadStackVar(vname);
         }
     }
 
-    if (mxd == 0) {
-        // not a real vector name but a scalar name
-        return IB::genLoadStackVar(vname);
-
-    } else if (mxd < gGlobal->gMaxCopyDelay) {
+    if (mxd < gGlobal->gMaxCopyDelay) {
         int d;
         if (isSigInt(delay, &d)) {
             return IB::genLoadArrayStructVar(vname, CS(delay));
@@ -2552,6 +3986,12 @@ void InstructionsCompiler::generateWidgetCode(Tree fulllabel, Tree varname, Tree
             for (const auto& j : values) {
                 if (key == "url") {
                     url = prepareURL(j);
+                } else if (gGlobal->isPythonBackend()) {
+                    // The NNX/Linen backends forward widget metadata (e.g.
+                    // [param:1]) to the generated add_soundfile call; other
+                    // backends drop non-url soundfile metadata.
+                    pushUserInterfaceMethod(IB::genAddMetaDeclareInst(
+                        tree2str(varname), rmWhiteSpaces(key), rmWhiteSpaces(j)));
                 }
             }
         }
@@ -2609,6 +4049,7 @@ void InstructionsCompiler::generateWidgetCode(Tree fulllabel, Tree varname, Tree
 
     } else if (isSigSoundfile(sig, path)) {
         fContainer->incUIActiveCount();
+        fContainer->incUISoundfileCount();
         pushUserInterfaceMethod(IB::genAddSoundfileInst(checkNullLabel(varname, label),
                                                         ((url == "") ? prepareURL(label) : url),
                                                         tree2str(varname)));

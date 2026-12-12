@@ -56,7 +56,7 @@ Tree SignalIdentity::transformation(Tree sig)
     double  r;
     Tree    c, sel, w, x, y, z, u, v, var, le, label, ff, largs, type, name, file, sf;
 
-    if (getUserData(sig)) {
+    if (sigXtendedData(sig)) {
         vector<Tree> newBranches;
         for (Tree b : sig->branches()) {
             newBranches.push_back(self(b));
@@ -200,6 +200,65 @@ Tree SignalIdentity::transformation(Tree sig)
 
     else if (isSigRegister(sig, &i, x)) {
         return sigRegister(i, self(x));
+    }
+
+    // FIR and IIR (port : signal-level filter kernels)
+    else if (isSigFIR(sig)) {
+        tvec c = sig->branches();
+        for (unsigned int k = 0; k < c.size(); k++) {
+            c[k] = self(c[k]);
+        }
+        return sigFIR(c);
+    } else if (isSigIIR(sig)) {
+        // the input and the coefficients (the node reads its own past without a branch)
+        tvec c = sig->branches();
+        for (unsigned int k = 0; k < c.size(); k++) {
+            c[k] = self(c[k]);
+        }
+        return sigIIR(c);
+    } else if (Tree tx; isSigBpf(sig)) {
+        // x, the thresholds, the regions
+        tvec c = sig->branches();
+        for (unsigned int k = 0; k < c.size(); k++) {
+            c[k] = self(c[k]);
+        }
+        tvec t, r;
+        isSigBpf(sig, tx, t, r);
+        const size_t n = t.size();
+        return sigBpf(c[0], tvec(c.begin() + 1, c.begin() + 1 + n), tvec(c.begin() + 1 + n, c.end()));
+    } else if (Tree tx, tc; isSigIRM(sig, tx, tc)) {
+        // the input and the pole (the node reads its own past without a branch)
+        Tree x = self(tx);
+        return sigIRM(x, self(tc));
+    } else if (Tree tx; isSigTemp(sig, tx)) {
+        return sigTemp(self(tx));
+    } else if (Tree tx; isSigNeg(sig, tx)) {
+        return sigNeg(self(tx));
+    } else if (Tree tx; isSigFrac(sig, tx)) {
+        return sigFrac(self(tx));
+    } else if (Tree tx; isSigCfrac(sig, tx)) {
+        return sigCfrac(self(tx));
+    } else if (Tree tx; isSigTpt(sig, tx)) {
+        return sigTpt(self(tx));
+    } else if (Tree tx, tp; isSigPhase(sig, tx, tp)) {
+        Tree x = self(tx);
+        return sigPhase(x, self(tp));
+    } else if (Tree tc, ta, tb; isSigMix(sig, tc, ta, tb)) {
+        Tree c = self(tc);
+        Tree a = self(ta);
+        return sigMix(c, a, self(tb));
+    } else if (isSigSum(sig)) {
+        tvec c = sig->branches();
+        for (unsigned int k = 0; k < c.size(); k++) {
+            c[k] = self(c[k]);
+        }
+        return sigSum(c);
+    } else if (isSigProd(sig)) {
+        tvec c = sig->branches();
+        for (unsigned int k = 0; k < c.size(); k++) {
+            c[k] = self(c[k]);
+        }
+        return sigProd(c);
     }
 
     else {

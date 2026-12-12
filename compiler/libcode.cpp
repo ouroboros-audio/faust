@@ -19,7 +19,7 @@
  ************************************************************************
  ************************************************************************/
 
-#ifdef WIN32
+#ifdef _WIN32
 #pragma warning(disable : 4996 4146 4244)
 #endif
 
@@ -36,6 +36,7 @@
 
 #include "Text.hh"
 #include "compatibility.hh"
+#include "compile.hh"
 #include "dag_instructions_compiler.hh"
 #include "description.hh"
 #include "doc.hh"
@@ -50,6 +51,7 @@
 #include "instructions_compiler_jax.hh"
 #include "labels.hh"
 #include "libfaust.h"
+#include "lowerNormalForm.hh"
 #include "normalform.hh"
 #include "ppbox.hh"
 #include "ppsig.hh"
@@ -97,8 +99,12 @@
 #include "java_code_container.hh"
 #endif
 
-#ifdef JAX_BUILD
-#include "jax_code_container.hh"
+#ifdef NNX_BUILD
+#include "nnx_code_container.hh"
+#endif
+
+#ifdef LINEN_BUILD
+#include "linen_code_container.hh"
 #endif
 
 #ifdef JULIA_BUILD
@@ -225,7 +231,10 @@ static bool openOutfile()
     } else if (gGlobal->gOutputFile != "") {
         gOutpath = (gGlobal->gOutputDir != "") ? (gGlobal->gOutputDir + "/" + gGlobal->gOutputFile)
                                                : gGlobal->gOutputFile;
-        unique_ptr<ofstream> fdst = unique_ptr<ofstream>(new ofstream(gOutpath.c_str()));
+        // binary: generated code is rewritten with seekp/tellp (back() in Text.cpp), and text
+        // mode breaks those offsets on Windows (CRLF translation, libstdc++).
+        unique_ptr<ofstream> fdst =
+            unique_ptr<ofstream>(new ofstream(gOutpath.c_str(), ios::out | ios::binary));
         if (!fdst->is_open()) {
             stringstream error;
             error << "ERROR : file '" << gOutpath << "' cannot be opened\n";
@@ -280,6 +289,30 @@ static void createHelperFile(const string& outpath)
                                 MAIN
 *****************************************************************/
 
+
+/**
+ * -ssi : evaluate the Faust expression of the test signal with the definitions
+ * of the program, as if it were defined next to process.
+ */
+static Tree evaluateSVGStepInput(Tree expandedDefList)
+{
+    static const char* kName  = "_faust_svg_step_input";
+    string             code   = string(kName) + " = " + gGlobal->gSVGStepInput + ";\n";
+    Tree               defs   = gGlobal->gReader.parseDefinitionsString(code, "--svg-step-input");
+    Tree               eqlist = expandedDefList;
+    for (Tree l = defs; !isNil(l); l = tl(l)) {
+        eqlist = cons(hd(l), eqlist);
+    }
+    Tree box = evaldocexpr(boxIdent(kName), eqlist);
+    if (gGlobal->gErrorCount > 0) {
+        stringstream error;
+        error << "ERROR : cannot evaluate the test signal of -ssi (--svg-step-input) '"
+              << gGlobal->gSVGStepInput << "'" << endl;
+        throw faustexception(error.str());
+    }
+    return box;
+}
+
 static Tree evaluateBlockDiagram(Tree expandedDefList, int& numInputs, int& numOutputs)
 {
     startTiming("evaluation");
@@ -307,7 +340,10 @@ static Tree evaluateBlockDiagram(Tree expandedDefList, int& numInputs, int& numO
     }
 
     if (gGlobal->gDrawSVGSwitch) {
-        drawSchema(process, subst("$0-svg", gGlobal->makeDrawPathNoExt()).c_str(), "svg");
+        Tree stepInput =
+            (gGlobal->gSVGStepSamples > 0) ? evaluateSVGStepInput(expandedDefList) : nullptr;
+        drawSchema(process, subst("$0-svg", gGlobal->makeDrawPathNoExt()).c_str(), "svg",
+                   stepInput);
     }
 
     if (gGlobal->gDetailsSwitch) {
@@ -362,8 +398,13 @@ static void compileLLVM(Tree signals, int numInputs, int numOutputs, bool genera
 #ifdef LLVM_BUILD
     gContainer = LLVMCodeContainer::createContainer(gGlobal->gClassName, numInputs, numOutputs);
 
-    // libc functions will be found by the LLVM linker, but not user defined ones...
+    // Only the C library functions listed by global::hasForeignFunction, and those registered
+    // with registerForeignFunction, are linked
     gGlobal->gAllowForeignFunction = false;
+    // A foreign constant or variable would be a global of the module, never linked to the host,
+    // so read as 0 : refused, but the sample rate (fSamplingFreq) and the block size (count)
+    gGlobal->gAllowForeignConstant = false;
+    gGlobal->gAllowForeignVar      = false;
     // FIR is generated with internal real instead of FAUSTFLOAT (see IB::genBasicTyped)
     gGlobal->gFAUSTFLOAT2Internal = true;
     gGlobal->gUseDefaultSound     = false;
@@ -538,7 +579,11 @@ static void compileOCPP(Tree signals, int numInputs, int numOutputs)
         gOldComp = new SchedulerCompiler(gGlobal->gClassName, gGlobal->gSuperClassName, numInputs,
                                          numOutputs);
     } else if (gGlobal->gVectorSwitch) {
-        gOldComp = new VectorCompiler(gGlobal->gClassName, gGlobal->gSuperClassName, numInputs,
+        // ocpp -vec routes to the super-node loop-split emission: the
+        // historical VectorCompiler relies on retired delay machinery
+        // (generateRec asserts). Same functionality, new structure.
+        gGlobal->gLoopSplit = true;
+        gOldComp = new ScalarCompiler(gGlobal->gClassName, gGlobal->gSuperClassName, numInputs,
                                       numOutputs);
     } else {
         gOldComp = new ScalarCompiler(gGlobal->gClassName, gGlobal->gSuperClassName, numInputs,
@@ -559,6 +604,10 @@ static void compileRust(Tree signals, int numInputs, int numOutputs, ostream* ou
 #ifdef RUST_BUILD
     gContainer =
         RustCodeContainer::createContainer(gGlobal->gClassName, numInputs, numOutputs, out);
+
+    // A Rust soundfile is never null: the DSP owns a default one (from the architecture file)
+    // until the host installs its own with 'set_soundfile'
+    gGlobal->gUseDefaultSound = false;
 
     if (gGlobal->gVectorSwitch) {
         // Required to not alias mutable buffers
@@ -603,10 +652,16 @@ static void compileJulia(Tree signals, int numInputs, int numOutputs, ostream* o
 {
 #ifdef JULIA_BUILD
     gGlobal->gAllowForeignFunction = false;  // No foreign functions
+    // Julia has no null pointer to test: soundfile fields are set to the default sound
+    // in the constructor (see JuliaInitFieldsVisitor) and replaced by 'addSoundfile!'
+    gGlobal->gUseDefaultSound = false;
     gContainer =
         JuliaCodeContainer::createContainer(gGlobal->gClassName, numInputs, numOutputs, out);
 
     if (gGlobal->gVectorSwitch) {
+        // Julia has no pointers: fold pointer aliases into indexed accesses
+        gGlobal->gRemoveVarAddress = true;
+
         gNewComp = new DAGInstructionsCompiler(gContainer);
     } else {
         gNewComp = new InstructionsCompiler1(gContainer);
@@ -650,13 +705,13 @@ static void compileJSFX(Tree signals, int numInputs, int numOutputs, ostream* ou
 
 static void compileJAX(Tree signals, int numInputs, int numOutputs, ostream* out)
 {
-#ifdef JAX_BUILD
+#ifdef NNX_BUILD
     gGlobal->gAllowForeignFunction =
         true;  // foreign functions are supported (we use jax.random.PRNG for example)
     gGlobal->gNeedManualPow =
         false;  // Standard pow function will be used in pow(x,y) when y in an integer
     gGlobal->gFAUSTFLOAT2Internal = true;
-    gContainer = JAXCodeContainer::createContainer(gGlobal->gClassName, numInputs, numOutputs, out);
+    gContainer = NNXCodeContainer::createContainer(gGlobal->gClassName, numInputs, numOutputs, out);
 
     if (gGlobal->gVectorSwitch) {
         gNewComp = new DAGInstructionsCompiler(gContainer);
@@ -669,7 +724,33 @@ static void compileJAX(Tree signals, int numInputs, int numOutputs, ostream* out
     }
     gNewComp->compileMultiSignal(signals);
 #else
-    throw faustexception("ERROR : -lang jax not supported since JAX backend is not built\n");
+    throw faustexception("ERROR : -lang nnx not supported since NNX backend is not built\n");
+#endif
+}
+
+static void compileLinen(Tree signals, int numInputs, int numOutputs, ostream* out)
+{
+#ifdef LINEN_BUILD
+    gGlobal->gAllowForeignFunction =
+        true;  // foreign functions are supported (we use jax.random.PRNG for example)
+    gGlobal->gNeedManualPow =
+        false;  // Standard pow function will be used in pow(x,y) when y in an integer
+    gGlobal->gFAUSTFLOAT2Internal = true;
+    gContainer =
+        LinenCodeContainer::createContainer(gGlobal->gClassName, numInputs, numOutputs, out);
+
+    if (gGlobal->gVectorSwitch) {
+        gNewComp = new DAGInstructionsCompiler(gContainer);
+    } else {
+        gNewComp = new InstructionsCompilerJAX(gContainer);
+    }
+
+    if (gGlobal->gPrintXMLSwitch || gGlobal->gPrintDocSwitch) {
+        gNewComp->setDescription(new Description());
+    }
+    gNewComp->compileMultiSignal(signals);
+#else
+    throw faustexception("ERROR : -lang linen not supported since Linen backend is not built\n");
 #endif
 }
 
@@ -791,12 +872,13 @@ static void compileWAST(Tree signals, int numInputs, int numOutputs, ostream* ou
 
     // FIR is generated with internal real instead of FAUSTFLOAT (see IB::genBasicTyped)
     gGlobal->gFAUSTFLOAT2Internal = true;
-    // the 'i' variable used in the scalar loop moves by bytes instead of frames
-    gGlobal->gLoopVarInBytes = true;
+    // scalar loops count bytes; vector loops count frames
+    gGlobal->gLoopVarInBytes = !gGlobal->gVectorSwitch;
     gGlobal->gWaveformInDSP  = true;  // waveform are allocated in the DSP and not as global data
     gGlobal->gMachinePtrSize = 4;     // WASM is currently 32 bits
-    gGlobal->gNeedManualPow =
-        false;  // Standard pow function will be used in pow(x,y) when y in an integer
+    // pow(x,y) with y a small integer is expanded in multiplications (the 'faustpower' functions,
+    // inlined by the container): a call of pow is an import of JavaScript's Math.pow
+    gGlobal->gNeedManualPow = true;
     // gGlobal->gHasTeeLocal = true;       // combined store/load
     gGlobal->gUseDefaultSound = false;
 
@@ -833,12 +915,13 @@ static void compileWASM(Tree signals, int numInputs, int numOutputs, ostream* ou
 
     // FIR is generated with internal real instead of FAUSTFLOAT (see IB::genBasicTyped)
     gGlobal->gFAUSTFLOAT2Internal = true;
-    // the 'i' variable used in the scalar loop moves by bytes instead of frames
-    gGlobal->gLoopVarInBytes = true;
+    // scalar loops count bytes; vector loops count frames
+    gGlobal->gLoopVarInBytes = !gGlobal->gVectorSwitch;
     gGlobal->gWaveformInDSP  = true;  // waveform are allocated in the DSP and not as global data
     gGlobal->gMachinePtrSize = 4;     // WASM is currently 32 bits
-    gGlobal->gNeedManualPow =
-        false;  // Standard pow function will be used in pow(x,y) when y in an integer
+    // pow(x,y) with y a small integer is expanded in multiplications (the 'faustpower' functions,
+    // inlined by the container): a call of pow is an import of JavaScript's Math.pow
+    gGlobal->gNeedManualPow = true;
     // gGlobal->gHasTeeLocal = true;        // combined store/load
     gGlobal->gUseDefaultSound = false;
 
@@ -890,7 +973,8 @@ static void compileDlang(Tree signals, int numInputs, int numOutputs, ostream* o
 static void compileVhdl(Tree signals, int numInputs, int numOutputs, ostream* out)
 {
 #ifdef VHDL_BUILD
-    signals                = simplifyToNormalForm(signals);
+    // the backend knows the binary operations : the nodes of the normal form lowered
+    signals                = lowerNormalForm(simplifyToNormalForm(signals));
     VhdlProducer vhdl_prod = VhdlProducer(signals, gGlobal->gClassName, numInputs, numOutputs);
     vhdl_prod.optimize();
     if (gGlobal->gVHDLTrace) {
@@ -910,7 +994,8 @@ static void compileVhdl(Tree signals, int numInputs, int numOutputs, ostream* ou
 static void compileSdf3(Tree signals, ostream* out)
 {
 #ifdef SDF3_BUILD
-    signals = simplifyToNormalForm(signals);
+    // the backend knows the binary operations : the nodes of the normal form lowered
+    signals = lowerNormalForm(simplifyToNormalForm(signals));
     Signal2SDF V;
     V.sigToSDF(signals, *out);
     if (gUseCout) {
@@ -1015,7 +1100,7 @@ static void generateCodeAux1(unique_ptr<ostream>& helpers, unique_ptr<ifstream>&
 static void printHeader(ostream& dst)
 {
     // defines the metadata we want to print as comments at the begin of in the C++ file
-    set<Tree> selectedKeys;
+    set<Tree, treeorder> selectedKeys;
     selectedKeys.insert(tree("name"));
     selectedKeys.insert(tree("author"));
     selectedKeys.insert(tree("copyright"));
@@ -1037,6 +1122,11 @@ static void printHeader(ostream& dst)
 
     dst << "//" << endl;
     dst << "// Code generated with Faust " << FAUSTVERSION << " (https://faust.grame.fr)" << endl;
+    // Same contract as the cpp backend : the canonical option line is embedded in
+    // the generated code (header comment now, compile_options metadata as a side
+    // effect), so tools reading the code -- the dashboard's config identity in
+    // particular -- never have to guess the options from the command line.
+    dst << "// Compilation options: " << gGlobal->printCompilationOptions1() << endl;
     dst << "//----------------------------------------------------------" << endl << endl;
 }
 
@@ -1113,8 +1203,10 @@ static void generateCode(Tree signals, int numInputs, int numOutputs, bool gener
         compileRust(signals, numInputs, numOutputs, gDst.get());
     } else if (gGlobal->gOutputLang == "java") {
         compileJava(signals, numInputs, numOutputs, gDst.get());
-    } else if (gGlobal->gOutputLang == "jax") {
+    } else if (gGlobal->gOutputLang == "nnx") {
         compileJAX(signals, numInputs, numOutputs, gDst.get());
+    } else if (gGlobal->gOutputLang == "linen") {
+        compileLinen(signals, numInputs, numOutputs, gDst.get());
     } else if (gGlobal->gOutputLang == "temp") {
         compileTemplate(signals, numInputs, numOutputs, gDst.get());
     } else if (gGlobal->gOutputLang == "asc") {
@@ -1163,6 +1255,9 @@ static void generateCode(Tree signals, int numInputs, int numOutputs, bool gener
     else {
         faustassert(false);
     }
+
+    // -wall : the numeric certificate, by a second analysis that leaves the code unchanged
+    reportNumericCertificate();
 
     endTiming("generateCode");
 }
@@ -1312,6 +1407,7 @@ LIBFAUST_API Tree DSPToBoxes(const string& name_app, const string& dsp_content, 
      1 - process command line
      *****************************************************************/
     gGlobal->reset();
+    gGlobal->gMetaDataSet.clear();  // a new program : the metadata of the previous one go
     gGlobal->initDirectories(argc1, argv1);
     gGlobal->processCmdline(argc1, argv1);
 
@@ -1475,11 +1571,6 @@ static void* createFactoryAux2(void* arg)
         const char** argv     = context->fArgv;
         bool         generate = context->fGenerate;
 
-        Tree             signals2 = simplifyToNormalForm(signals1);
-        MaxInputsCounter counter(signals2);
-        int              numInputs  = counter.fMaxInputs;
-        int              numOutputs = context->fNumOutputs;
-
         /****************************************************************
          1 - process command line
          *****************************************************************/
@@ -1488,6 +1579,13 @@ static void* createFactoryAux2(void* arg)
         gGlobal->processCmdline(argc, argv);
 
         gGlobal->initDocumentNames();
+
+        // the normal form under the options of the command line (-double, -rui...), and
+        // after the reset of the state, whose certificates it fills
+        Tree             signals2 = simplifyToNormalForm(signals1);
+        MaxInputsCounter counter(signals2);
+        int              numInputs  = counter.fMaxInputs;
+        int              numOutputs = context->fNumOutputs;
 
         // Open output file
         openOutfile();

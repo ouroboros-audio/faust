@@ -23,49 +23,28 @@
 
 #include "Text.hh"
 #include "floats.hh"
-#include "xtended.hh"
+#include "xtendedCodegen.hh"
+#include "exception.hh"
 
-class SinPrim : public xtended {
+class SinPrim : public xtendedCodegen {
    public:
-    SinPrim() : xtended("sin") {}
+    SinPrim() : xtendedCodegen("sin") {}
 
     virtual unsigned int arity() override { return 1; }
 
     virtual bool needCache() override { return true; }
 
-    virtual ::Type inferSigType(ConstTypes args) override
-    {
-        faustassert(args.size() == 1);
-
-        Type     t = args[0];
-        interval i = t->getInterval();
-
-        return castInterval(floatCast(t),
-                            gAlgebra.Sin(i));  // to replace by sin(pi*i) once the new version of
-                                               // the interval library is plugged in
-    }
-
-    virtual int inferSigOrder(const std::vector<int>& args) override { return args[0]; }
 
     virtual Tree computeSigOutput(const std::vector<Tree>& args) override
     {
         num n;
         if (isNum(args[0], n)) {
-            // Symbolic computation of sin(n)
-            double x = fmod(n, 2 * M_PI);
-            if (comparable(x, 0)) {  // sin(0)
-                return tree(0.0);    // sin(0) = 0
-            } else if (comparable(x, 2 * M_PI)) {
-                return tree(0.0);  // sin(2.PI) = 0
-            } else if (comparable(x, M_PI)) {
-                return tree(0.0);  // sin(PI) = 0
-            } else if (comparable(x, M_PI / 2)) {
-                return tree(1.0);  // sin(PI/2) = 1
-            } else if (comparable(x, 3 * M_PI / 2)) {
-                return tree(-1.0);  // sin(3*PI/2) = -1
-            } else {
-                return tree(sin(x));  // sin(x)
+            // the exact value at the angles k*pi/m that have one, the library function elsewhere
+            double v;
+            if (exactSin(double(n), v)) {
+                return tree(v);
             }
+            return tree(sin(double(n)));
         } else {
             return tree(symbol(), args[0]);
         }
@@ -77,6 +56,10 @@ class SinPrim : public xtended {
         faustassert(args.size() == arity());
         faustassert(types.size() == arity());
 
+        // the version without a call that the interval of the argument allows (xtendedCodegen.hh)
+        if (ValueInst* v = generateInlineMath(container, "sin", args, types)) {
+            return v;
+        }
         return generateFun(container, subst("sin$0", isuffix()), args, result, types);
     }
 
@@ -86,6 +69,10 @@ class SinPrim : public xtended {
         faustassert(args.size() == arity());
         faustassert(types.size() == arity());
 
+        const std::string v = inlineMathFunction("sin", types);
+        if (!v.empty()) {
+            return subst("$1($0)", args[0], v);
+        }
         return subst("sin$1($0)", args[0], isuffix());
     }
 
@@ -96,12 +83,6 @@ class SinPrim : public xtended {
         faustassert(types.size() == arity());
 
         return subst("\\sin\\left($0\\right)", args[0]);
-    }
-
-    virtual Tree diff(const std::vector<Tree>& args) override
-    {
-        // sin(x)' = cos(x)
-        return sigCos(args[0]);
     }
 
     double compute(const std::vector<Node>& args) override { return sin(args[0].getDouble()); }

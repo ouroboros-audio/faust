@@ -58,7 +58,7 @@ class Occurrences : public virtual Garbageable {
 class OccMarkup : public virtual Garbageable {
     Tree                 fRootTree;    ///< occurrences computed within this tree
     Tree                 fPropKey;     ///< key used to store occurrences property
-    std::map<Tree, Tree> fConditions;  ///< condition associated to each tree
+    std::map<Tree, Tree, treeorder> fConditions;  ///< condition associated to each tree
 
     void         incOcc(Tree env, int v, int r, int d, Tree xc,
                         Tree t);                    ///< inc the occurrence of t in context v,r
@@ -67,7 +67,7 @@ class OccMarkup : public virtual Garbageable {
 
    public:
     OccMarkup() : fRootTree(nullptr), fPropKey(nullptr) {}
-    OccMarkup(std::map<Tree, Tree> conditions)
+    OccMarkup(std::map<Tree, Tree, treeorder> conditions)
         : fRootTree(nullptr), fPropKey(nullptr), fConditions(conditions)
     {
     }
@@ -77,3 +77,6 @@ class OccMarkup : public virtual Garbageable {
 };
 
 #endif
+
+// true when a kernel reads this signal through a tap at delay >= 1
+bool hasKernelDelayedTap(Tree sig);

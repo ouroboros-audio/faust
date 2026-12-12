@@ -23,7 +23,63 @@ The use of `make` allows to benefit from parallelism (option -j n).
 The generated impulse responses are stored in a folder named `ir`.
 Type `make help` for details about the available targets.
 
-There is no target `clean`: simply delete the `ir` folder or one of its subfolders to regenerate the impulse responses.
+`make clean-ir` deletes generated impulse-test sources, executables and responses
+under `ir/`; run it before each comparison. `make clean` removes the test
+harness executables.
+
+##### Java impulse responses
+
+`make java` (or `make leg/java/double`) generates the corpus in `-double`
+using `archs/impulsearch.java`, compiles it with `javac`, runs it with `java`,
+and compares the results with the existing `reference/` files via
+`filesCompare`. Sources, classes and responses are kept in `ir/java/double/`.
+
+```sh
+make -C tests/impulse-tests clean-ir
+make -C tests/impulse-tests java -k -j4 FAUST="$(pwd)/build/bin/faust" \
+  JAVA=/path/to/jdk/bin/java JAVAC=/path/to/jdk/bin/javac
+```
+
+The test requires Python 3 and a working JDK. Tool selection uses explicit
+`JAVA`/`JAVAC` overrides first, then `JAVA_HOME`, the macOS JDK locator, and
+finally `PATH`. For example, with a JDK installed:
+
+```sh
+JAVA_HOME=/path/to/jdk make -C tests/impulse-tests java -k -j4 \
+  FAUST="$(pwd)/build/bin/faust"
+```
+
+`JAVAFLAGS` and `JAVACFLAGS` allow extra toolchain options. Preflight prints
+the compiler source commit and JDK versions, compiles and runs a small Java
+program, then exercises the validator and comparator with negative controls.
+A missing or incompatible JDK fails with instructions for configuring it.
+
+Every invocation regenerates and compiles the selected corpus, executes each
+DSP in fixed and fragmented modes and performs all comparisons, including when `ir/` already exists.
+The modes use fixed 64-frame blocks and deterministic fragmented blocks
+(1, 7, 3, 19, 2, 11, 5 frames), keeping the same input and control timeline.
+Each response is compared with the reference and the modes are compared with
+each other. A passing program reports two reference comparisons and one
+block-partition comparison. `bs.dsp` runs only in fixed mode because its foreign
+`count` variable makes the signal depend on block size; this exclusion is
+reported explicitly. `-k` continues through the corpus after a failure;
+the final success summary is printed only if every selected program passed.
+
+`tools/java-impulse.py` validates header labels, dimensions, frame count,
+consecutive indices, channel counts, finite samples and end of file before
+calling `filesCompare`. Automatic negative controls cover altered values,
+truncated/empty responses, bad headers/indices/channel counts, NaN/infinity
+and extra data. Failed generation, compilation, execution or comparison
+fails the target; incomplete output is removed.
+
+The architecture matches the first 15000-frame scalar segment of the native
+reference: 44100 Hz, an impulse on every input, default UI controls and
+buttons pressed for the first 64 frames. `filesCompare -part` compares that
+segment without regenerating references. The polyphonic segments of the
+C++ harness are not exercised by this architecture.
+`sound.dsp` is explicitly excluded because Java has no soundfile support.
+Targeted math regressions remain in `tests/compile-tests/java-math.py`.
+The Ubuntu workflow runs this gate with Temurin JDK 21.
 
 ##### AssemblyScript shortcut
 
@@ -43,8 +99,7 @@ To run the quick reference subset check:
 ### Testing the Box, Signal, Type and FIR intermediate steps
 
 - the Box tree (created by the `-e`option) can be generated as a textual file. A set of references files can be created using `make reference-box`, then tested using `make test-box`.
-- the Signal tree (created by the `-norm1`option) can be generated as a textual file. A set of references files can be created using `make reference-signal`, then tested using `make test-signal`.
-- the Type tree (created by the `-norm2`option) can be generated as a textual file. A set of references files can be created using `make reference-type`, then tested using `make test-type`.
+- the Signal tree, with its types (created by the `-norm` option), can be generated as a textual file. A set of references files can be created using `make reference-signal`, then tested using `make test-signal`.
 - the FIR output can be generated as a textual file. A set of references files can be created using `make reference-fir`, then tested using `make test-fir`.
 
 ### Testing C++ output
@@ -73,13 +128,45 @@ The generated impulse responses are not preserved by the shell scripts. Intermed
 
 You should run `make tools` before first run of `tests.sh`.
 
-### JAX tests
+### NNX and Linen tests
 
 #### Prerequisites
 
-- `faust` must be available from the `../../build/bin` folder. It must be compiled with the JAX backend
+- `faust` must be available from the `../../build/bin` folder. It must be compiled with the NNX and Linen backends
 - install the python requirements: `pip install -r requirements.txt`
-- install [JAX](https://jax.readthedocs.io/en/latest/) and [Flax](https://flax.readthedocs.io/en/latest/). These are harder to install, so they're left out of `requirements.txt`
+- install [JAX](https://jax.readthedocs.io/en/latest/) and [Flax](https://flax.readthedocs.io/en/latest/):
+  - For new environments: `pip install jax-ai-stack` (includes JAX, Flax, and other useful libraries with pinned versions)
+  - For CI/existing environments: `pip install --upgrade jax jaxlib flax` (installs latest versions)
+
+#### Debugging a single failing NNX test
+
+Instead of re-running the full suite, generate, run, and compare one DSP at a time:
+
+```bash
+FAUST=$PWD/../../build/bin/faust
+mkdir -p ir/nnx/double
+
+# Generate the Python code for a specific file
+$FAUST -lang nnx dsp/table2.dsp -a archs/impulse_nnx.py -double > ir/nnx/double/nnx_table2.py
+
+# Run it to produce the impulse response
+python3 ir/nnx/double/nnx_table2.py > ir/nnx/double/table2.ir
+
+# Compare against the reference
+./filesCompare ir/nnx/double/table2.ir reference/table2.ir
+```
+
+When the output differs, two comparisons help locate the problem:
+
+```bash
+# Inspect the compiler's intermediate representation
+$FAUST -lang nnx dsp/table2.dsp -d > /tmp/table2_debug.txt
+
+# Generate the C++ version of the same DSP to see the expected structure
+$FAUST -lang cpp dsp/table2.dsp -o /tmp/table2.cpp
+```
+
+The same workflow applies to the Linen backend with `-lang linen` and `archs/impulse_linen.py`.
 
 ### TODO
 

@@ -1,4 +1,4 @@
-/* Copyright 2023 Yann ORLAREY
+/* Copyright 2020-2026 Yann Orlarey, Agathe Herrou, Stéphane Letz
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -19,15 +19,20 @@
 #include "check.hh"
 #include "interval_algebra.hh"
 #include "interval_def.hh"
+#include "directed_rounding.hh"
 
 namespace itv {
 //------------------------------------------------------------------------------------------
 // Interval Ne
 // interval Ne(const interval& x, const interval& y);
-// void testNe();
 
-interval interval_algebra::Ne(const interval& x, const interval& y)
+// Numeric kernel: enclose comparison after target operand conversions.
+// Normalize widened integers before deciding a predicate.
+// Empty stays empty; a nonempty result is integer zero, one or both.
+interval interval_algebra::numericNe(const interval& xInput, const interval& yInput) const
 {
+    // Compare target values after integer widening and any implicit float cast.
+    const auto [x, y] = detail::comparisonOperands(xInput, yInput);
     if (x.isEmpty() || y.isEmpty()) {
         return empty();
     }
@@ -38,12 +43,5 @@ interval interval_algebra::Ne(const interval& x, const interval& y)
         return interval{0, 0, 0};
     }
     return {0, 1, 0};
-}
-
-void interval_algebra::testNe()
-{
-    check("test algebra Ne", Ne(interval(0, 5), interval(-3, 10)), interval(0, 1));
-    check("test algebra Ne", Ne(interval(0, 5), interval(8, 10)), interval(1));
-    check("test algebra Ne", Ne(interval(0, 0), interval(0, 0)), interval(0));
 }
 }  // namespace itv

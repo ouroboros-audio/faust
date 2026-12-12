@@ -1,4 +1,4 @@
-/* Copyright 2023 Yann ORLAREY
+/* Copyright 2020-2026 Yann Orlarey, Agathe Herrou, Stéphane Letz
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -19,18 +19,22 @@
 #include "check.hh"
 #include "interval_algebra.hh"
 #include "interval_def.hh"
+#include "directed_rounding.hh"
 
 namespace itv {
 //------------------------------------------------------------------------------------------
 // Interval Atan2
 // interval Atan2(const interval& x, const interval& y);
-// void testAtan2();
 
 // be careful with the order of the arguments:
 // atan2 is typically called as atan2(y,x)
 // (where (x,y) are the cartesian coordinates of the point we wish to retrieve the angle of)
-interval interval_algebra::Atan2(const interval& y, const interval& x)
+// Numeric kernel: numeric atan2(y, x) image. Float/double endpoints round outward and a
+// possible negative-axis cut covers both signs of pi. Quad/fixed retain
+// their historical rule; LSB is an estimate and Validity is attached by the public transfer.
+interval interval_algebra::numericAtan2Bounds(const interval& y, const interval& x) const
 {
+    if (detail::usesNativeBounds()) return detail::doubleAtan2Bounds(y, x);
     if (x.isEmpty() || y.isEmpty()) {
         return empty();
     }
@@ -111,22 +115,5 @@ interval interval_algebra::Atan2(const interval& y, const interval& x)
     }
 
     return {lo, hi, precision};
-}
-
-void interval_algebra::testAtan2()
-{
-    // std::cout << "Atan2 not implemented" << std::endl;
-    /* analyzeBinaryMethod(10, 1000000, "atan2", interval(1, 2, -24), interval(1, 2, -24), atan2,
-    &interval_algebra::Atan2); analyzeBinaryMethod(10, 1000000, "atan2", interval(-1, 2, -24),
-    interval(1, 2, -24), atan2, &interval_algebra::Atan2); analyzeBinaryMethod(10, 1000000, "atan2",
-    interval(-2, -1, -24), interval(1, 2, -24), atan2, &interval_algebra::Atan2);
-    analyzeBinaryMethod(10, 1000000, "atan2", interval(-2, -1, -24), interval(-1, 2, -24), atan2,
-    &interval_algebra::Atan2); analyzeBinaryMethod(10, 1000000, "atan2", interval(-2, -1, -24),
-    interval(-2, -1, -24), atan2, &interval_algebra::Atan2);*/
-
-    analyzeBinaryMethod(10, 1000000, "atan2", interval(-1, 2, -24), interval(-1, 2, -24), atan2,
-                        &interval_algebra::Atan2);
-    analyzeBinaryMethod(10, 1000000, "atan2", interval(-1, 2, -24), interval(-2, -1, -24), atan2,
-                        &interval_algebra::Atan2);
 }
 }  // namespace itv

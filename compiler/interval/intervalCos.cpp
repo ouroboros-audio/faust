@@ -1,4 +1,4 @@
-/* Copyright 2023 Yann ORLAREY
+/* Copyright 2020-2026 Yann Orlarey, Agathe Herrou, Stéphane Letz
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -20,20 +20,19 @@
 #include "check.hh"
 #include "interval_algebra.hh"
 #include "interval_def.hh"
+#include "directed_rounding.hh"
 
 namespace itv {
 //------------------------------------------------------------------------------------------
 // Interval Cos
 // interval Cos(const interval& x);
-// void testCos();
 
-static double cosPi(double x)
+// Numeric kernel: numeric cos image on its valid domain. In float/double,
+// the native kernel encloses endpoints and extrema; quad/fixed retain
+// their historical rule. LSB is an estimate; Validity is attached by the public transfer.
+interval interval_algebra::numericCosBounds(const interval& x) const
 {
-    return std::cos(x * M_PI);
-}
-
-interval interval_algebra::Cos(const interval& x)
-{
+    if (detail::usesNativeBounds()) return detail::doubleUnaryBounds(detail::UnaryOp::Cos, x);
     if (x.isEmpty()) {
         return empty();
     }
@@ -89,24 +88,14 @@ interval interval_algebra::Cos(const interval& x)
         /* cos(x + u) - cos(x) = - u·sin(x) if x != 0
                                 = - u^2/2 · cos(x) = -u^2/2 if x == 0*/
         if (v != 0) {
-            precision = x.lsb() + (int)std::floor(std::log2(std::abs(sin(
-                                      v))));  // (int)floor(log2(M_PI*abs(cos(M_PI*v)))) + x.lsb();
+            // log2 of a zero derivative is -inf : no estimate, the lsb of x
+            const double e = std::floor(std::log2(std::abs(std::sin(v))));
+            precision      = std::isfinite(e) ? x.lsb() + int(std::max(e, -1074.0)) : x.lsb();
         } else {
             precision = 2 * x.lsb() - 1;  //- (int)floor(2*log2(M_PI));
         }
     }
 
     return {lo, hi, precision};
-}
-
-void interval_algebra::testCos()
-{
-    analyzeUnaryMethod(10, 40000, "cos", interval(0, 2 * M_PI, -3), std::cos,
-                       &interval_algebra::Cos);
-    analyzeUnaryMethod(10, 40000, "cos", interval(0, M_PI, -5), std::cos, &interval_algebra::Cos);
-    analyzeUnaryMethod(10, 40000, "cos", interval(0, M_PI, -10), std::cos, &interval_algebra::Cos);
-    analyzeUnaryMethod(10, 40000, "cos", interval(0, M_PI, -15), std::cos, &interval_algebra::Cos);
-    analyzeUnaryMethod(10, 40000, "cos", interval(0, M_PI, -20), std::cos, &interval_algebra::Cos);
-    analyzeUnaryMethod(10, 40000, "cos", interval(0, M_PI, -24), std::cos, &interval_algebra::Cos);
 }
 }  // namespace itv

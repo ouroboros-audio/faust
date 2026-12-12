@@ -35,6 +35,7 @@ user.mk
 !*.xcodeproj/xcshareddata/
 !*.xcworkspace/contents.xcworkspacedata
 tests/impulse-tests/ir
+tests/impulse-tests/build-controls
 ### ESLint
 .eslintrc.json
 *-mdoc
@@ -43,7 +44,19 @@ tests/impulse-tests/ir
 .idea/
 ### Pyenv
 .python-version
+### Python bytecode
+__pycache__/
+*.py[cod]
 ### Gradle (Android builds)
 .gradle/
 ### CMake
 CMakeFiles/
+
+# JAX test artifacts
+tests/jax-tests/generated/
+tests/jax-tests/*.test
+tests/jax-tests/*.output.log
+
+# dynamic CLAP plugin build output
+architecture/clap/FaustDynamic.clap/
+architecture/clap/*.o

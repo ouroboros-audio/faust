@@ -21,6 +21,7 @@
 
 #include <climits>
 
+#include "xtendedCodegen.hh"
 #include "Text.hh"
 #include "cpp_code_container.hh"
 #include "cpp_gpu_code_container.hh"
@@ -135,7 +136,7 @@ void CPPCodeContainer::produceMetadata(int tabs)
         } else {
             // But the "author" meta data is accumulated, the upper level becomes the main author
             // and sub-levels become "contributor"
-            for (set<Tree>::iterator j = i.second.begin(); j != i.second.end(); j++) {
+            for (set<Tree, treeorder>::iterator j = i.second.begin(); j != i.second.end(); j++) {
                 if (j == i.second.begin()) {
                     tab(tabs + 1, *fOut);
                     *fOut << "m->declare(\"" << *(i.first) << "\", " << **j << ");";
@@ -255,8 +256,11 @@ void CPPCodeContainer::produceInternal()
         *fOut << "void fill" << fKlassName << subst("(int $0, int* " + fTableName + ") {", counter);
     } else {
         tab(n + 1, *fOut);
+        // Match the table's interval-derived element type in fixed-point mode.
+        CStringTypeManager tm(xfloat(), "*");
+        string elem = (fTableElemType) ? tm.generateType(fTableElemType) : ifloat();
         *fOut << "void fill" << fKlassName
-              << subst("(int $0, $1* " + fTableName + ") {", counter, ifloat());
+              << subst("(int $0, $1* " + fTableName + ") {", counter, elem);
     }
     tab(n + 2, *fOut);
     fCodeProducer->Tab(n + 2);
@@ -306,6 +310,52 @@ void CPPCodeContainer::produceClass()
     // Libraries
     printLibrary(*fOut);
     printIncludeFile(*fOut);
+
+    // Two's-complement wrapping integer arithmetic: signed overflow is UB in
+    // C++ and newer compilers exploit it at -O2/-O3 (the integer noise LCG
+    // miscompiles), so int add/sub/mul render as these helpers. The guard
+    // keeps multiple DSP classes in one translation unit legal.
+    *fOut << "#ifndef FAUST_INT_WRAP" << endl;
+    *fOut << "#define FAUST_INT_WRAP" << endl;
+    *fOut << "inline int faust_wrap_add(int a, int b) { return int((unsigned int)a + (unsigned "
+             "int)b); }"
+          << endl;
+    *fOut << "inline int faust_wrap_sub(int a, int b) { return int((unsigned int)a - (unsigned "
+             "int)b); }"
+          << endl;
+    *fOut << "inline int faust_wrap_mul(int a, int b) { return int((unsigned int)a * (unsigned "
+             "int)b); }"
+          << endl;
+    *fOut << "#endif" << endl;
+
+    // -ftz 2 tests the exponent bits of real values: memcpy reads them from
+    // any expression without breaking strict aliasing, and compiles to a move.
+    if (gGlobal->gFTZMode == 2) {
+        *fOut << "#ifndef FAUST_FLOAT_BITS" << endl;
+        *fOut << "#define FAUST_FLOAT_BITS" << endl;
+        *fOut << "#include <cstdint>" << endl;
+        *fOut << "#include <cstring>" << endl;
+        *fOut << "inline int faust_float_bits(float x) { int r; std::memcpy(&r, &x, sizeof(r)); "
+                 "return r; }"
+              << endl;
+        *fOut << "inline int64_t faust_double_bits(double x) { int64_t r; std::memcpy(&r, &x, "
+                 "sizeof(r)); return r; }"
+              << endl;
+        *fOut << "#endif" << endl;
+    }
+    // Int32 shifts and abs in a defined form : a shift count taken modulo 32, a left shift on
+    // the unsigned bits, abs(INT_MIN) = INT_MIN ; written where the operands do not prove
+    // the plain form defined
+    // the real max and min (LES-NAN-DU-MAX-ET-DU-MIN), before every class that uses them
+    xtendedCodegen::printMinMaxHelpers(*fOut, true);
+    *fOut << "#ifndef FAUST_INT_SHIFT" << endl;
+    *fOut << "#define FAUST_INT_SHIFT" << endl;
+    *fOut << "inline int faust_wrap_shl(int a, int k) { return int((unsigned int)a << (k & 31)); }" << endl;
+    *fOut << "inline int faust_wrap_shr(int a, int k) { return a >> (k & 31); }" << endl;
+    *fOut << "inline int faust_wrap_ushr(int a, int k) { return int((unsigned int)a >> (k & 31)); }" << endl;
+    *fOut << "inline int faust_wrap_abs(int a) { return (a < 0) ? int(0u - (unsigned int)a) : a; }" << endl;
+    *fOut << "#endif" << endl;
+    tab(n, *fOut);
 
     if (gGlobal->gNamespace != "" && gGlobal->gArchFile == "") {
         tab(n, *fOut);
@@ -473,7 +523,13 @@ void CPPCodeContainer::produceClass()
         *fOut << fKlassName << "(const " << fKlassName << "&) = default;";
         tab(n + 1, *fOut);
         tab(n + 1, *fOut);
-        *fOut << "virtual ~" << fKlassName << "() = default;";
+        // Only when generateDestructor() will not write one of its own : a
+        // container with destroy instructions -- the work stealing scheduler,
+        // for one -- gets a destructor with a body, and declaring both makes
+        // the class illegal.
+        if (fDestroyInstructions->fCode.size() == 0) {
+            *fOut << "virtual ~" << fKlassName << "() = default;";
+        }
         tab(n + 1, *fOut);
         tab(n + 1, *fOut);
         *fOut << fKlassName << "& operator=(const " << fKlassName << "&) = default;";
@@ -504,7 +560,7 @@ void CPPCodeContainer::produceClass()
     tab(n + 1, *fOut);
     if (gGlobal->gInlineTable) {
         // Empty classInit
-        *fOut << "static void classInit(int sample_rate) {}";
+        *fOut << "static void classInit(int) {}";
         tab(n + 1, *fOut);
         // To be used in instanceInit
         tab(n + 1, *fOut);
@@ -517,7 +573,9 @@ void CPPCodeContainer::produceClass()
         back(1, *fOut);
         *fOut << "}";
     } else {
-        *fOut << "static void classInit(int sample_rate) {";
+        const bool empty = fStaticInitInstructions->fCode.empty()
+                           && fPostStaticInitInstructions->fCode.empty();
+        *fOut << "static void classInit(int" << (empty ? "" : " sample_rate") << ") {";
         tab(n + 2, *fOut);
         fCodeProducer->Tab(n + 2);
         generateStaticInit(fCodeProducer);
@@ -951,7 +1009,8 @@ void CPPScalarCodeContainer::generateCompute(int n)
     generateComputeBlock(fCodeProducer);
 
     // Generates one single scalar loop
-    ForLoopInst* loop = fCurLoop->generateScalarLoop(fFullCount);
+    // twice under the settled regime (CodeLoop::generateScalarLoops)
+    StatementInst* loop = fCurLoop->generateScalarLoops(fFullCount);
     loop->accept(fCodeProducer);
 
     /*

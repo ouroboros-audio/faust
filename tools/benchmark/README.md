@@ -71,7 +71,7 @@ Note that using the `-inj foo.cpp` option allows to compile any C++ class contai
 
 The **dynamic-jack-gtk/dynamic-coreaudio-gtk** tools use the dynamic compilation chain, compile a Faust DSP source, and run it with the LLVM or Interpreter backend. They can also read a precompiled DSP factory, either in IR (.ll), bitcode (.bc), or machine code (.mc) when using the LLVM backend, or byte code (.fbc) when using the Interpreter backend. The `-edit` option can be used to start an *edit/compile/run loop* where the DSP can be edited with an external editor, will be recompiled on the fly each time it changes, and then executed. 
 
-`dynamic-jack-gtk|dynamic-coreaudio-gtk [-llvm|interp] [-edit] [-generic] [-nvoices <num>] [-all] [-midi] [-osc] [-httpd] [-resample] [additional Faust options (-vec -vs 8...)] foo.dsp/foo.ll/foo.bc/foo.mc/foo.fbc`
+`dynamic-jack-gtk|dynamic-coreaudio-gtk [-llvm|interp] [-edit] [-generic] [-nvoices <num>] [-effect <effect.dsp>|auto] [-all] [-midi] [-osc] [-httpd] [-resample] [additional Faust options (-vec -vs 8...)] foo.dsp/foo.ll/foo.bc/foo.mc/foo.fbc`
 
 Here are the available options:
 
@@ -80,11 +80,15 @@ Here are the available options:
 - `-edit' to start an edit/compile/run loop, using a foo.dsp kind of source file`
 - `-generic to JIT for a generic CPU (otherwise 'native' mode is used)`
 - `-nvoices <num> to start the DSP in polyphonic mode with <num> voices`
+- `-effect <effect.dsp> to connect a global output effect after the DSP or the mixed polyphonic voices`
+- `-effect auto to use the effect defined as 'effect' in the input .dsp file, with automatic channel adaptation`
 - `-all' to active the 'all voices always playing' mode when polyphony is used`
 - `-midi to activate MIDI control`
 - `-osc to activate OSC control`
 - `-httpd to activate HTTPD control`
 - `-resample' to resample soundfiles to the audio driver sample rate`
+
+With `-effect <effect.dsp>`, the effect inputs must match the DSP outputs. In `-edit` mode, changes to the effect file also trigger recompilation.
 
 Additional Faust compiler options can be given. Note that the Interpreter backend can be launched in *trace* mode, so that various statistics on the running code are collected and displayed while running and/or when closing the application. For developers, the *FAUST_INTERP_TRACE* environment variable can be set to values from 1 to 7 (see the [interp-tracer](#interp-tracer) tool). 
 
@@ -162,7 +166,7 @@ Here are the available options:
 
 The **faustbench** tool uses the C++ backend to generate a set of C++ files produced with different Faust compiler options. All files are then compiled in a unique binary that will measure the DSP CPU usage of all versions of the compiled DSP. The tool is supposed to be launched in a terminal, but it can be used to generate an iOS project, ready to be launched and tested in Xcode. Using the `-source` option allows to create and keep the intermediate C++ files, with a Makefile to produce the binary. The generated DSP struct memory size in bytes is also printed for each compiler option.
 
-Note that result is given as *MBytes/sec* (higher is better) which is computed as the mean of the 10 best values on the measurement period, and taking in account the number channels that are processed. An estimation of the DSP CPU use (in percentage of the available bandwidth at 44.1 kHz) is also computed using the effective duration of the measure. This value may not be perfectly coherent with the MBytes/sec value which is the one to be taken in account.
+Note that result is given as *Mframes/sec* (millions of audio frames processed per second, higher is better) which is computed as the mean of the 50 best values on the measurement period. Being independent of the sample size and of the number of channels, this value can be directly compared between `float` and `-double` versions of the same DSP. An estimation of the DSP CPU use (in percentage of the available bandwidth at 44.1 kHz) is also computed using the effective duration of the measure. This value may not be perfectly coherent with the Mframes/sec value which is the one to be taken in account.
 
 `faustbench [-notrace] [-generic] [-ios] [-single] [-fast] [-run <num>] [-bs <frames>] [-source] [-double] [-opt <level(0..3|-1)>] [-us <factor>] [-ds <factor>] [-filter <filter(0..4)>] [additional Faust options (-vec -vs 8...)] foo.dsp` 
 
@@ -177,7 +181,7 @@ Here are the available options:
  - `-bs <frames> to set the buffer-size in frames`
  - `-source to keep the intermediate source folder and exit`
  - `-double to compile DSP in double and set FAUSTFLOAT to double`
- - `-opt <level (0..3|-1)>' to pass an optimisation level to C++ (-1 means 'maximal level =-Ofast for now' but may change in the future)`
+ - `-opt <level (0..3|-1)>' to pass an optimisation level to C++ (-1 means 'maximal level =-O3 -ffast-math for now' but may change in the future)`
  - `-us <factor> to upsample the DSP by a factor (can be 2, 3, 4, 8, 16, 32)`
  - `-ds <factor> to downsample the DSP by a factor (can be 2, 3, 4, 8, 16, 32)`
  - `-filter <filter> for upsampling or downsampling [0..4], 0 means no filtering`
@@ -190,7 +194,7 @@ Additional Faust options (like `-mcd 2...`) can be added on the list of all alre
 
 The **faustbench-llvm** tool uses the libfaust library and its LLVM backend to dynamically compile DSP objects produced with different Faust compiler options, and then measures their DSP CPU usage. Additional Faust compiler options can be given beside the ones that will be automatically explored by the tool.
 
-Note that result is given as *MBytes/sec* (higher is better) which is computed as the mean of the 10 best values on the measurement period and taking in account the number channels that are processed. An estimation of the DSP CPU use (in percentage of the available bandwidth at 44.1 kHz) is also computed using the effective duration of the measure. This value may not be perfectly coherent with the MBytes/sec value which is the one to be taken in account, and is finally used to return the best estimation.
+Note that result is given as *Mframes/sec* (millions of audio frames processed per second, higher is better) which is computed as the mean of the 50 best values on the measurement period. Being independent of the sample size and of the number of channels, this value can be directly compared between `float` and `-double` versions of the same DSP. An estimation of the DSP CPU use (in percentage of the available bandwidth at 44.1 kHz) is also computed using the effective duration of the measure. This value may not be perfectly coherent with the Mframes/sec value which is the one to be taken in account, and is finally used to return the best estimation.
 
 Alhough they are estimated using the LLVM backend, note that the result given by **faustbench-llvm** can perfectly be used to optimize the C++ code later on, since both compilation chains are based on the same LLVM infrastructure.
 
@@ -219,7 +223,7 @@ The **faustbench-wasm** tool tests a given DSP program in [node.js](https://node
 
 ## faust2benchwasm
 
-The **faust2benchwasm** tool generates an HTML page embedding benchmark code, to be tested in browsers, and displaying the performances as MBytes/sec and DSP CPU use.
+The **faust2benchwasm** tool generates an HTML page embedding benchmark code, to be tested in browsers, and displaying the performances as Mframes/sec and DSP CPU use.
 
 `faust2benchwasm [-opt] [-html] [-emcc] [-jsmem] [additional Faust options (-ftz 2...)] foo.dsp` 
 

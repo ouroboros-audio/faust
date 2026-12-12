@@ -1,4 +1,4 @@
-/* Copyright 2023 Yann ORLAREY
+/* Copyright 2020-2026 Yann Orlarey, Agathe Herrou, Stéphane Letz
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -20,15 +20,19 @@
 #include "check.hh"
 #include "interval_algebra.hh"
 #include "interval_def.hh"
+#include "directed_rounding.hh"
 
 namespace itv {
 //------------------------------------------------------------------------------------------
 // Interval Tanh
 // interval Tanh(const interval& x);
-// void testTanh();
 
-interval interval_algebra::Tanh(const interval& x)
+// Numeric kernel: numeric tanh image on its valid domain. In float/double,
+// the native kernel encloses endpoints and extrema; quad/fixed retain
+// their historical rule. LSB is an estimate; Validity is attached by the public transfer.
+interval interval_algebra::numericTanhBounds(const interval& x) const
 {
+    if (detail::usesNativeBounds()) return detail::doubleUnaryBounds(detail::UnaryOp::Tanh, x);
     if (x.isEmpty()) {
         return empty();
     }
@@ -44,18 +48,5 @@ interval interval_algebra::Tanh(const interval& x)
     }
 
     return {std::tanh(x.lo()), std::tanh(x.hi()), precision};
-}
-
-void interval_algebra::testTanh()
-{
-    // analyzeUnaryMethod(20, 2000, "tanh", interval(-10, 10), std::tanh, &interval_algebra::Tanh);
-    analyzeUnaryMethod(20, 2000, "tanh", interval(-10, 10, 0), std::tanh, &interval_algebra::Tanh);
-    analyzeUnaryMethod(20, 2000, "tanh", interval(-10, 10, -5), std::tanh, &interval_algebra::Tanh);
-    analyzeUnaryMethod(20, 2000, "tanh", interval(-10, 10, -10), std::tanh,
-                       &interval_algebra::Tanh);
-    analyzeUnaryMethod(20, 2000, "tanh", interval(-10, 10, -15), std::tanh,
-                       &interval_algebra::Tanh);
-    analyzeUnaryMethod(20, 2000, "tanh", interval(-10, 10, -20), std::tanh,
-                       &interval_algebra::Tanh);
 }
 }  // namespace itv

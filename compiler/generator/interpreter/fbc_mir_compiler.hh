@@ -22,7 +22,10 @@
 #ifndef _FBC_MIR_COMPILER_H
 #define _FBC_MIR_COMPILER_H
 
+#include <cstdlib>
+#include <cstring>
 #include <map>
+#include <set>
 #include <string>
 
 #include "fbc_executor.hh"
@@ -69,6 +72,140 @@ class FBCMIRCompiler : public FBCExecuteFun<REAL> {
     MIR_reg_t fMIRInputs;
     MIR_reg_t fMIROutputs;
     MIR_reg_t fMIRSoundTable;
+
+    /*
+     Promotion of heap cells to registers: a heap cell that the DSP
+     block only accesses with a constant offset, outside every region it accesses with a computed index (the
+     indexed instructions carry the region size in fOffset2), lives in a register for the whole DSP block: loaded
+     at entry, stored back at exit if the block writes it. Nothing else runs on the heaps during the DSP block, so
+     the results do not change (x1.37 on geometric mean over 12 DSPs, see tests/interp-tests/interp-ydsp).
+     On by default (FAUST_INTERP_MIR_PROMOTE=0 turns it off). See makeNonLeaf for the MIR defect it reaches.
+    */
+    bool                     fPromote = true;
+    std::map<int, MIR_reg_t> fRealCells, fIntCells;
+    std::set<int>            fRealStored, fIntStored;
+
+    struct Accesses {
+        std::set<int>                    realCells, intCells;
+        std::vector<std::pair<int, int>> realRegions, intRegions;  // [base, base + size)
+    };
+
+    static bool inRegions(int off, const std::vector<std::pair<int, int>>& regions)
+    {
+        for (auto& r : regions) {
+            if (off >= r.first && off < r.first + r.second) return true;
+        }
+        return false;
+    }
+
+    // The heap accesses of a block and of the blocks it owns (kLoop, kSelect*, kIf; kCondBranch's branch is the
+    // loop body it jumps back to). An indexed access whose index is the kInt32Value just before it is a cell.
+    static void collectAccesses(FBCBlockInstruction<REAL>* block, Accesses& acc)
+    {
+        if (!block) return;
+        FBCBasicInstruction<REAL>* prev = nullptr;
+        for (FBCBasicInstruction<REAL>* ins : block->fInstructions) {
+            int o1 = ins->fOffset1, o2 = ins->fOffset2;
+            switch (ins->fOpcode) {
+                case FBCInstruction::kLoadReal:
+                case FBCInstruction::kStoreReal:
+                    acc.realCells.insert(o1);
+                    break;
+                case FBCInstruction::kLoadInt:
+                case FBCInstruction::kStoreInt:
+                    acc.intCells.insert(o1);
+                    break;
+                case FBCInstruction::kBlockShiftReal:
+                    for (int i = o2; i <= o1; i++) acc.realCells.insert(i);
+                    break;
+                case FBCInstruction::kBlockShiftInt:
+                    for (int i = o2; i <= o1; i++) acc.intCells.insert(i);
+                    break;
+                case FBCInstruction::kLoadIndexedReal:
+                case FBCInstruction::kStoreIndexedReal:
+                case FBCInstruction::kLoadIndexedInt:
+                case FBCInstruction::kStoreIndexedInt: {
+                    bool real = ins->fOpcode == FBCInstruction::kLoadIndexedReal ||
+                                ins->fOpcode == FBCInstruction::kStoreIndexedReal;
+                    if (prev && prev->fOpcode == FBCInstruction::kInt32Value) {
+                        (real ? acc.realCells : acc.intCells).insert(o1 + prev->fIntValue);
+                    } else {
+                        (real ? acc.realRegions : acc.intRegions).push_back({o1, o2});
+                    }
+                    break;
+                }
+                default:
+                    break;
+            }
+            if (ins->fOpcode == FBCInstruction::kLoop || ins->fOpcode == FBCInstruction::kSelectReal ||
+                ins->fOpcode == FBCInstruction::kSelectInt || ins->fOpcode == FBCInstruction::kIf) {
+                collectAccesses(ins->fBranch1, acc);
+                collectAccesses(ins->fBranch2, acc);
+            }
+            prev = ins;
+        }
+    }
+
+    void promoteCells(FBCBlockInstruction<REAL>* block)
+    {
+        Accesses acc;
+        collectAccesses(block, acc);
+        for (int off : acc.realCells) {
+            if (off < 0 || inRegions(off, acc.realRegions)) continue;
+            MIR_reg_t cell = createVar(getRealTy(), "cell_real");
+            MIR_append_insn(fContext, fCompute,
+                            MIR_new_insn(fContext, typedReal(MIR_FMOV, MIR_DMOV), MIR_new_reg_op(fContext, cell),
+                                         MIR_new_mem_op(fContext, getRealTy(), 0, fMIRRealHeap,
+                                                        createIndexReg(off), sizeof(REAL))));
+            fRealCells[off] = cell;
+        }
+        for (int off : acc.intCells) {
+            if (off < 0 || inRegions(off, acc.intRegions)) continue;
+            MIR_reg_t cell = createVar(getInt64Ty(), "cell_i64");
+            MIR_append_insn(fContext, fCompute,
+                            MIR_new_insn(fContext, MIR_MOV, MIR_new_reg_op(fContext, cell),
+                                         MIR_new_mem_op(fContext, MIR_T_I32, 0, fMIRIntHeap, createIndexReg(off),
+                                                        sizeof(int))));
+            fIntCells[off] = cell;
+        }
+    }
+
+    // MIR's AArch64 code generator can allocate lr (x30), a call-used register, and skips the prologue and
+    // epilogue of a leaf function that saves no register and uses no stack: a leaf function that uses lr then
+    // returns to the address left in it. Promotion keeps more values live and reaches lr in leaf blocks (the
+    // impulse test stereoecho.dsp with -dlt 0, with MIR 99c65079 and dc2c763f). A call to an empty function makes
+    // the block a non-leaf function, whose prologue saves lr: one call per compute(). It is made at the end of the
+    // block, after the promoted cells are stored back, so that no value has to survive it (a value live across a
+    // call needs a callee-saved register, and the promoted cells would not all get one).
+    void makeNonLeaf()
+    {
+        if (fFunProto.find("mir_nop_proto") == fFunProto.end()) {
+            fFunProto["mir_nop_proto"] = MIR_new_proto_arr(fContext, "mir_nop_proto", 0, NULL, 0, NULL);
+        }
+        MIR_item_t proto = fFunProto["mir_nop_proto"];
+        MIR_item_t fun   = MIR_new_import(fContext, "mir_nop");
+        MIR_append_insn(fContext, fCompute,
+                        MIR_new_call_insn(fContext, 2, MIR_new_ref_op(fContext, proto),
+                                          MIR_new_ref_op(fContext, fun)));
+    }
+
+    void storePromotedCells()
+    {
+        for (int off : fRealStored) {
+            MIR_append_insn(fContext, fCompute,
+                            MIR_new_insn(fContext, typedReal(MIR_FMOV, MIR_DMOV),
+                                         MIR_new_mem_op(fContext, getRealTy(), 0, fMIRRealHeap,
+                                                        createIndexReg(off), sizeof(REAL)),
+                                         MIR_new_reg_op(fContext, fRealCells[off])));
+        }
+        for (int off : fIntStored) {
+            MIR_append_insn(fContext, fCompute,
+                            MIR_new_insn(fContext, MIR_MOV,
+                                         MIR_new_mem_op(fContext, MIR_T_I32, 0, fMIRIntHeap, createIndexReg(off),
+                                                        sizeof(int)),
+                                         MIR_new_reg_op(fContext, fIntCells[off])));
+        }
+    }
 
     // Global variable for all soundfiles
     Soundfile** fSoundArrayTable;
@@ -201,19 +338,41 @@ class FBCMIRCompiler : public FBCExecuteFun<REAL> {
         return index_reg;
     }
 
+    // An int value used as a memory index. MIR's 32-bit operations (ADDS, SUBS, ANDS...) leave the upper half of
+    // their 64-bit register undefined, while a memory operand reads the whole register: the index is sign-extended
+    // from its low 32 bits first.
+    MIR_reg_t popIndex()
+    {
+        MIR_reg_t index = createVar(getInt64Ty(), "index");
+        MIR_append_insn(fContext, fCompute,
+                        MIR_new_insn(fContext, MIR_EXT32, MIR_new_reg_op(fContext, index),
+                                     MIR_new_reg_op(fContext, popValue())));
+        return index;
+    }
+
     MIR_reg_t createAddOffsetReg(int index)
     {
-        // Add offset
+        // Add offset, in 64 bits to a sign-extended index
         MIR_reg_t index_reg = createIndexReg(index);
+        MIR_reg_t value_reg = popIndex();
         MIR_append_insn(fContext, fCompute,
-                        MIR_new_insn(fContext, MIR_ADDS, MIR_new_reg_op(fContext, index_reg),
+                        MIR_new_insn(fContext, MIR_ADD, MIR_new_reg_op(fContext, index_reg),
                                      MIR_new_reg_op(fContext, index_reg),
-                                     MIR_new_reg_op(fContext, popValue())));
+                                     MIR_new_reg_op(fContext, value_reg)));
         return index_reg;
     }
 
     void pushLoadIntArray(int index)
     {
+        auto cell = fIntCells.find(index);
+        if (cell != fIntCells.end()) {
+            MIR_reg_t load_res = createVar(getInt64Ty(), "load_i64");
+            MIR_append_insn(fContext, fCompute,
+                            MIR_new_insn(fContext, MIR_MOV, MIR_new_reg_op(fContext, load_res),
+                                         MIR_new_reg_op(fContext, cell->second)));
+            pushValue(load_res);
+            return;
+        }
         // Load index in a local
         pushLoadIntArrayImp(createIndexReg(index));
     }
@@ -232,6 +391,16 @@ class FBCMIRCompiler : public FBCExecuteFun<REAL> {
 
     void pushLoadRealArray(int index)
     {
+        auto cell = fRealCells.find(index);
+        if (cell != fRealCells.end()) {
+            MIR_reg_t load_res = createVar(getRealTy(), "load_real");
+            MIR_append_insn(fContext, fCompute,
+                            MIR_new_insn(fContext, typedReal(MIR_FMOV, MIR_DMOV),
+                                         MIR_new_reg_op(fContext, load_res),
+                                         MIR_new_reg_op(fContext, cell->second)));
+            pushValue(load_res);
+            return;
+        }
         // Load index in a local
         pushLoadRealArrayImp(createIndexReg(index));
     }
@@ -251,6 +420,17 @@ class FBCMIRCompiler : public FBCExecuteFun<REAL> {
 
     void pushStoreIntArray(int index)
     {
+        auto cell = fIntCells.find(index);
+        if (cell != fIntCells.end()) {
+            // MIR's 32-bit operations (ADDS, SUBS...) leave the upper half of their 64-bit register undefined, and
+            // the int values are used as 64-bit indexes. Storing to the int heap and loading back sign-extends
+            // the value: EXT32 does the same for the register of a promoted cell.
+            MIR_append_insn(fContext, fCompute,
+                            MIR_new_insn(fContext, MIR_EXT32, MIR_new_reg_op(fContext, cell->second),
+                                         MIR_new_reg_op(fContext, popValue())));
+            fIntStored.insert(index);
+            return;
+        }
         // Load index in a local
         pushStoreIntArrayImp(createIndexReg(index));
     }
@@ -267,6 +447,15 @@ class FBCMIRCompiler : public FBCExecuteFun<REAL> {
 
     void pushStoreRealArray(int index)
     {
+        auto cell = fRealCells.find(index);
+        if (cell != fRealCells.end()) {
+            MIR_append_insn(fContext, fCompute,
+                            MIR_new_insn(fContext, typedReal(MIR_FMOV, MIR_DMOV),
+                                         MIR_new_reg_op(fContext, cell->second),
+                                         MIR_new_reg_op(fContext, popValue())));
+            fRealStored.insert(index);
+            return;
+        }
         // Load index in a local
         pushStoreRealArrayImp(createIndexReg(index));
     }
@@ -300,7 +489,7 @@ class FBCMIRCompiler : public FBCExecuteFun<REAL> {
             fContext, fCompute,
             MIR_new_insn(
                 fContext, typedReal(MIR_FMOV, MIR_DMOV), MIR_new_reg_op(fContext, load_res),
-                MIR_new_mem_op(fContext, getRealTy(), 0, load_res_ptr, popValue(), sizeof(REAL))));
+                MIR_new_mem_op(fContext, getRealTy(), 0, load_res_ptr, popIndex(), sizeof(REAL))));
         pushValue(load_res);
     }
 
@@ -316,15 +505,18 @@ class FBCMIRCompiler : public FBCExecuteFun<REAL> {
                                      MIR_new_mem_op(fContext, getInt64Ty(), 0, fMIROutputs,
                                                     index_reg, sizeof(int64_t))));
 
-        // Store the value
+        // Store the value: the sample index is on top of the stack, the value below it (popped in this order, in
+        // separate statements: the order of evaluation of function arguments is unspecified)
+        MIR_reg_t sample_reg = popIndex();
+        MIR_reg_t value_reg  = popValue();
         MIR_append_insn(fContext, fCompute,
                         MIR_new_insn(fContext, typedReal(MIR_FMOV, MIR_DMOV),
-                                     MIR_new_mem_op(fContext, getRealTy(), 0, store_res_ptr,
-                                                    popValue(), sizeof(REAL)),
-                                     MIR_new_reg_op(fContext, popValue())));
+                                     MIR_new_mem_op(fContext, getRealTy(), 0, store_res_ptr, sample_reg,
+                                                    sizeof(REAL)),
+                                     MIR_new_reg_op(fContext, value_reg)));
     }
 
-    void pushLoadSoundFieldInt(const std::string& sf_name)
+    MIR_reg_t genLoadSoundFile(const std::string& sf_name)
     {
         faustassert(this->fSoundTable.find(sf_name) != this->fSoundTable.end());
 
@@ -335,42 +527,74 @@ class FBCMIRCompiler : public FBCExecuteFun<REAL> {
                         MIR_new_insn(fContext, MIR_MOV, MIR_new_reg_op(fContext, sf_ptr),
                                      MIR_new_mem_op(fContext, getInt64Ty(), 0, fMIRSoundTable,
                                                     sf_reg, sizeof(int64_t))));
-        // Load SoundFile field: pointer is handled as an Int64
-        MIR_reg_t field_index = popValue();
-        MIR_reg_t field_ptr   = createVar(getInt64Ty(), "field_ptr");
-        MIR_append_insn(fContext, fCompute,
-                        MIR_new_insn(fContext, MIR_MOV, MIR_new_reg_op(fContext, field_ptr),
-                                     MIR_new_mem_op(fContext, getInt64Ty(), 0, sf_ptr, field_index,
-                                                    sizeof(int64_t))));
+        return sf_ptr;
+    }
 
-        // Load SoundFile part in the field: result is an Int32
-        MIR_reg_t part     = popValue();
-        MIR_reg_t part_val = createVar(getInt64Ty(), "part_val");
-        MIR_append_insn(
-            fContext, fCompute,
-            MIR_new_insn(fContext, MIR_MOV, MIR_new_reg_op(fContext, part_val),
-                         MIR_new_mem_op(fContext, getInt64Ty(), 0, field_ptr, part, sizeof(int))));
-        pushValue(part_val);
+    // Byte offset of a field in the packed Soundfile structure
+    static MIR_disp_t getSoundFieldOffset(int field_index)
+    {
+        switch (field_index) {
+            case Soundfile::kBuffers:
+                return offsetof(Soundfile, fBuffers);
+            case Soundfile::kLength:
+                return offsetof(Soundfile, fLength);
+            case Soundfile::kSR:
+                return offsetof(Soundfile, fSR);
+            case Soundfile::kOffset:
+                return offsetof(Soundfile, fOffset);
+            case Soundfile::kChannels:
+                return offsetof(Soundfile, fChannels);
+            default:
+                faustassert(false);
+                return 0;
+        }
+    }
+
+    // The field index is a constant kept in the instruction
+    void pushLoadSoundFieldInt(const std::string& sf_name, int field_index)
+    {
+        MIR_reg_t sf_ptr = genLoadSoundFile(sf_name);
+
+        if (field_index == Soundfile::kChannels) {
+            // Scalar field: result is an Int32
+            MIR_reg_t chan_val = createVar(getInt64Ty(), "chan_val");
+            MIR_append_insn(
+                fContext, fCompute,
+                MIR_new_insn(fContext, MIR_MOV, MIR_new_reg_op(fContext, chan_val),
+                             MIR_new_mem_op(fContext, MIR_T_I32, getSoundFieldOffset(field_index),
+                                            sf_ptr, 0, 1)));
+            pushValue(chan_val);
+        } else {
+            // Array field: pointer is handled as an Int64
+            MIR_reg_t field_ptr = createVar(getInt64Ty(), "field_ptr");
+            MIR_append_insn(
+                fContext, fCompute,
+                MIR_new_insn(fContext, MIR_MOV, MIR_new_reg_op(fContext, field_ptr),
+                             MIR_new_mem_op(fContext, getInt64Ty(),
+                                            getSoundFieldOffset(field_index), sf_ptr, 0, 1)));
+
+            // Load SoundFile part in the field: result is an Int32
+            MIR_reg_t part     = popValue();
+            MIR_reg_t part_val = createVar(getInt64Ty(), "part_val");
+            MIR_append_insn(
+                fContext, fCompute,
+                MIR_new_insn(fContext, MIR_MOV, MIR_new_reg_op(fContext, part_val),
+                             MIR_new_mem_op(fContext, MIR_T_I32, 0, field_ptr, part, sizeof(int))));
+            pushValue(part_val);
+        }
     }
 
     void pushLoadSoundFieldReal(const std::string& sf_name)
     {
-        faustassert(this->fSoundTable.find(sf_name) != this->fSoundTable.end());
+        MIR_reg_t sf_ptr = genLoadSoundFile(sf_name);
 
-        // Load SoundFile: pointer is handled as an Int64
-        MIR_reg_t sf_reg = createIndexReg(fSoundTableID[sf_name]);
-        MIR_reg_t sf_ptr = createVar(getInt64Ty(), "sf_ptr");
-        MIR_append_insn(fContext, fCompute,
-                        MIR_new_insn(fContext, MIR_MOV, MIR_new_reg_op(fContext, sf_ptr),
-                                     MIR_new_mem_op(fContext, getInt64Ty(), 0, fMIRSoundTable,
-                                                    sf_reg, sizeof(int64_t))));
         // Load SoundFile buffer: pointer is handled as an Int64
-        MIR_reg_t buffer_field = popValue();
-        MIR_reg_t buffer_ptr   = createVar(getInt64Ty(), "buffer_ptr");
-        MIR_append_insn(fContext, fCompute,
-                        MIR_new_insn(fContext, MIR_MOV, MIR_new_reg_op(fContext, buffer_ptr),
-                                     MIR_new_mem_op(fContext, getInt64Ty(), 0, sf_ptr, buffer_field,
-                                                    sizeof(int64_t))));
+        MIR_reg_t buffer_ptr = createVar(getInt64Ty(), "buffer_ptr");
+        MIR_append_insn(
+            fContext, fCompute,
+            MIR_new_insn(fContext, MIR_MOV, MIR_new_reg_op(fContext, buffer_ptr),
+                         MIR_new_mem_op(fContext, getInt64Ty(),
+                                        getSoundFieldOffset(Soundfile::kBuffers), sf_ptr, 0, 1)));
 
         // Load SoundFile channel from the buffer: pointer is handled as an Int64
         MIR_reg_t chan     = popValue();
@@ -431,6 +655,7 @@ class FBCMIRCompiler : public FBCExecuteFun<REAL> {
     }
 
     // Integer version
+    static void mir_nop() {}
     static int mir_abs(int val) { return std::abs(val); }
 
     static int mir_min_i(int val1, int val2) { return std::min(val1, val2); }
@@ -483,6 +708,13 @@ class FBCMIRCompiler : public FBCExecuteFun<REAL> {
             //(*it)->write(&std::cout);
             // MIR_output(fContext, stderr);
 
+            // With promotion, an indexed access whose index is the kInt32Value just before it is a cell access
+            // (the same rule as collectAccesses), so that it reads or writes the cell's register.
+            int const_index = 0;
+            bool has_const_index = fPromote && it != block->fInstructions.begin() &&
+                                   (*(it - 1))->fOpcode == FBCInstruction::kInt32Value;
+            if (has_const_index) const_index = (*(it - 1))->fIntValue;
+
             switch ((*it)->fOpcode) {
                 // Numbers
                 case FBCInstruction::kRealValue: {
@@ -509,7 +741,7 @@ class FBCMIRCompiler : public FBCExecuteFun<REAL> {
 
                 // Memory load/store
                 case FBCInstruction::kLoadSoundFieldInt:
-                    pushLoadSoundFieldInt((*it)->fName);
+                    pushLoadSoundFieldInt((*it)->fName, (*it)->fOffset1);
                     it++;
                     break;
 
@@ -541,24 +773,48 @@ class FBCMIRCompiler : public FBCExecuteFun<REAL> {
                 // Indexed memory load/store: constant values are added at generation time by
                 // CreateBinOp...
                 case FBCInstruction::kLoadIndexedReal: {
+                    if (has_const_index) {
+                        popValue();
+                        pushLoadRealArray((*it)->fOffset1 + const_index);
+                        it++;
+                        break;
+                    }
                     pushLoadRealArrayImp(createAddOffsetReg((*it)->fOffset1));
                     it++;
                     break;
                 }
 
                 case FBCInstruction::kLoadIndexedInt: {
+                    if (has_const_index) {
+                        popValue();
+                        pushLoadIntArray((*it)->fOffset1 + const_index);
+                        it++;
+                        break;
+                    }
                     pushLoadIntArrayImp(createAddOffsetReg((*it)->fOffset1));
                     it++;
                     break;
                 }
 
                 case FBCInstruction::kStoreIndexedReal: {
+                    if (has_const_index) {
+                        popValue();
+                        pushStoreRealArray((*it)->fOffset1 + const_index);
+                        it++;
+                        break;
+                    }
                     pushStoreRealArrayImp(createAddOffsetReg((*it)->fOffset1));
                     it++;
                     break;
                 }
 
                 case FBCInstruction::kStoreIndexedInt: {
+                    if (has_const_index) {
+                        popValue();
+                        pushStoreIntArray((*it)->fOffset1 + const_index);
+                        it++;
+                        break;
+                    }
                     pushStoreIntArrayImp(createAddOffsetReg((*it)->fOffset1));
                     it++;
                     break;
@@ -1018,6 +1274,7 @@ class FBCMIRCompiler : public FBCExecuteFun<REAL> {
         : FBCExecuteFun<REAL>(fbc_block, sound_table)
     {
         // Math functions
+        gMathLib["mir_nop"] = (void*)mir_nop;
         gMathLib["mir_abs"] = (void*)mir_abs;
 
         gMathLib["mir_min_i"] = (void*)mir_min_i;
@@ -1085,8 +1342,15 @@ class FBCMIRCompiler : public FBCExecuteFun<REAL> {
         fMIRSoundTable = MIR_reg(fContext, "sound_table", fCompute->u.func);
 
         // Compile compute body
+        const char* promote = std::getenv("FAUST_INTERP_MIR_PROMOTE");
+        fPromote            = !(promote && std::strcmp(promote, "0") == 0);
+        if (fPromote) promoteCells(fbc_block);
         MIR_label_t entry_block = MIR_new_label(fContext);
         CompileBlock(fbc_block, entry_block);
+        if (fPromote) {
+            storePromotedCells();
+            makeNonLeaf();
+        }
 
         // Add return
         MIR_append_insn(fContext, fCompute, MIR_new_ret_insn(fContext, 0));

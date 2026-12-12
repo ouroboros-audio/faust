@@ -346,10 +346,10 @@ function benchOne(dsp, run)
     return (time2 - time1);
 }
 
-function megapersec(frames, chans, dur)
+function megaframespersec(frames, dur)
 {
-	// Use 4 bytes for samples
-	return (frames * chans * 4) / (1024 * 1024 * dur);
+	// Millions of frames per second, independent of the sample size and channel count
+	return frames / (1e6 * dur);
 }
 
 function bench(instance, memory, display_handler)
@@ -375,12 +375,12 @@ function bench(instance, memory, display_handler)
  		// Do the bench and keep result
 		var duration = benchOne(DSP, run);
 		var cpu = (duration * sample_rate) / (run * buffer_size * 10);
-		var mega = megapersec(buffer_size, (DSP.getNumInputs() + DSP.getNumOutputs()), duration/run/1000);
+		var mega = megaframespersec(buffer_size, duration/run/1000);
 		
 		mega_results.push(mega);
 		cpu_results.push(cpu);
     	
-		console.log("MBytes/sec : " + mega.toFixed(2));
+		console.log("Mframes/sec : " + mega.toFixed(2));
 		console.log("DSP CPU % : " + cpu.toFixed(2));
     }
     
@@ -395,7 +395,7 @@ function bench(instance, memory, display_handler)
     var mega_mean = mega_sum/bench_num;
     var cpu_mean = cpu_sum/bench_num;
     
-	console.log("MBytes/sec mean: " + mega_mean.toFixed(2));
+	console.log("Mframes/sec mean: " + mega_mean.toFixed(2));
 	console.log("DSP CPU mean % : " + cpu_mean.toFixed(2));
 
     if (display_handler) {
@@ -407,6 +407,22 @@ faust.createmydsp = function(display_handler)
 {
     var module_memory = new WebAssembly.Memory({ initial: 512 });
     
+    // Math.round uses ties toward +infinity; round uses ties away from zero.
+    var faust_round = function(x) { return Math.sign(x) * Math.round(Math.abs(x)); };
+    // JS % is an exact fmod, so the IEEE remainder is exact too.
+    var faust_remainder = function(x, y) {
+        var p = Math.abs(y);
+        var r = Math.abs(x);
+        // Exact; r % Infinity is r when p + p overflows, and NaN for y = 0, y = NaN or x = inf.
+        r = r % (p + p);
+        if (p < 4.450147717014403e-308) {
+            if (r + r > p) { r -= p; if (r + r >= p) r -= p; }
+        } else {
+            var h = 0.5 * p;
+            if (r > h) { r -= p; if (r >= h) r -= p; }
+        }
+        return (x < 0 || Object.is(x, -0)) ? -r : r;
+    };
     var importObject = {
         
         "global.Math": {
@@ -436,9 +452,9 @@ faust.createmydsp = function(display_handler)
             _log10f: Math.log10,
             _max_f: Math.max,
             _min_f: Math.min,
-            _remainderf: function(x, y) { return x - Math.round(x/y) * y; },
+            _remainderf: faust_remainder,
             _powf: Math.pow,
-            _roundf: Math.fround,
+            _roundf: faust_round,
             _sinf: Math.sin,
             _sqrtf: Math.sqrt,
             _tanf: Math.tan,
@@ -457,9 +473,9 @@ faust.createmydsp = function(display_handler)
             _log10: Math.log10,
             _max_: Math.max,
             _min_: Math.min,
-            _remainder:function(x, y) { return x - Math.round(x/y) * y; },
+            _remainder: faust_remainder,
             _pow: Math.pow,
-            _round: Math.fround,
+            _round: faust_round,
             _sin: Math.sin,
             _sqrt: Math.sqrt,
             _tan: Math.tan,

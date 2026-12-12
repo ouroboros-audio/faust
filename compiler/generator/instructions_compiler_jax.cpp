@@ -56,7 +56,14 @@ ValueInst* InstructionsCompilerJAX::generateDelayLine(ValueInst* exp, BasicTyped
             ccs, IB::genStoreArrayStructVar(vname, IB::genInt32NumInst(0), exp)));
 
         // Generates post processing copy code to update delay values
-        pushPostComputeDSPMethod(IB::genControlInst(ccs, generateShiftArray(vname, mxd)));
+        if (mxd == 1) {
+            pushPostComputeDSPMethod(IB::genControlInst(ccs, generateCopyArray(vname, 0, 1)));
+        } else if (mxd == 2) {
+            pushPostComputeDSPMethod(IB::genControlInst(ccs, generateCopyArray(vname, 1, 2)));
+            pushPostComputeDSPMethod(IB::genControlInst(ccs, generateCopyArray(vname, 0, 1)));
+        } else {
+            pushPostComputeDSPMethod(IB::genControlInst(ccs, generateShiftArray(vname, mxd)));
+        }
 
     } else {
         int N = pow2limit(mxd + 1);
@@ -136,7 +143,11 @@ ValueInst* InstructionsCompilerJAX::generateSoundfile(Tree sig, Tree path)
     string varname = gGlobal->getFreshID("fSoundfile");
     string SFcache = varname + "ca";
 
-    fUITree.addUIWidget(reverse(tl(path)), uiWidget(hd(path), tree(varname), sig));
+    Tree uipath   = reverse(tl(path));
+
+    Tree uiwidget = uiWidget(hd(path), tree(varname), sig);
+
+    fUITree.addUIWidget(uipath, uiwidget);
 
     pushDeclare(IB::genDecStructVar(varname, IB::genBasicTyped(Typed::kSound_ptr)));
 
@@ -151,7 +162,7 @@ ValueInst* InstructionsCompilerJAX::generateSoundfile(Tree sig, Tree path)
             block, IB::genBlockInst()));
     }
 
-    if (gGlobal->gOneSample >= 0) {
+    if (gGlobal->gOneSample) {
         pushDeclare(IB::genDecStructVar(SFcache, IB::genBasicTyped(Typed::kSound_ptr)));
         pushComputeBlockMethod(IB::genStoreStructVar(SFcache, IB::genLoadStructVar(varname)));
     } else {

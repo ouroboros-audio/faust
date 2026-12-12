@@ -19,10 +19,16 @@ lang ?= wasm
 wasmarch ?= ../../architecture/webaudio/wasm-standalone-node-wrapper-double.js
 wastarch ?= ../../architecture/webaudio/wasm-standalone-node-wrapper-double.js
 FAUSTOPTIONS ?= 
+# The wast code converts reals to integers with 'i32.trunc_sat_*', a feature binaryen leaves
+# off by default (node runs it). Any assembler called as 'ASSEMBLER IN -o OUT' fits, for
+# instance WASMAS="wasm-tools parse".
+WASMAS ?= wasm-as --enable-nontrapping-float-to-int
 
 .PHONY: test 
 
 dspfiles := $(wildcard dsp/*.dsp)
+# osc_enable is not tested : the enable and control primitives it uses are being removed
+dspfiles := $(filter-out dsp/osc_enable.dsp,$(dspfiles))
 listfiles = $(dspfiles:dsp/%.dsp=ir/$1/%.ir) 
 
 SRCDIR := tools
@@ -61,49 +67,49 @@ filesCompare: $(SRCDIR)/filesCompare.cpp
 	$(MAKE) filesCompare
 
 #########################################################################
+# The node wrapper reads 'DSP.wasm', 'DSP.json' and 'mydsprc' in its own directory : only
+# these file names take the name of the program ($1), the wrapper being $2. Its identifiers
+# (faust.mydsp, FaustDSP, startDSP...) are left as they are, since a program name such as
+# fmod-precedence is not a valid JavaScript identifier.
+wrapper = sed -e "s/'DSP\.wasm'/'$1.wasm'/; s/'DSP\.json'/'$1.json'/; s/'mydsprc'/'$1rc'/" $2
+
+# node runs in the directory of the program, in a subshell, so that the output and the
+# removal of a failed one use the path seen from here.
+runnode = (cd $(dir $1) && node --expose-wasm $(notdir $1)) > $2 || (rm -f $2; false)
+
+#########################################################################
 # rules for wasm
 ir/$(wasmdir)/%.ir: ir/$(wasmdir)/%.js reference/%.ir
-	cd $(dir $<) && node --expose-wasm $(notdir $<) > $(notdir $@) || (rm -f $@; false)
+	$(call runnode,$<,$@)
 	$(COMPARE) $@ reference/$(notdir $@) -1 -part || (rm -f $@; false)
-	
+
 ir/$(wasmdir)/%.js : ir/$(wasmdir)/%.wasm
-	cat $(wasmarch) | sed -e 's/mydsp/$(basename $(notdir $<))/g' | sed -e 's/DSP/$(basename $(notdir $<))/g' > $@.tmp
+	$(call wrapper,$(basename $(notdir $<)),$(wasmarch)) > $@.tmp
 	mv $@.tmp $@
 	
-ir/$(wasmdir)/%.wasm : dsp/%.dsp
+ir/$(wasmdir)/%.wasm : dsp/%.dsp | ir/$(wasmdir)
 	$(FAUST) -double -lang wasm -I dsp -i $(FAUSTOPTIONS) $< -o $@
 	
 # Specific rule to test 'control' primitive, using a 'fake' test...
-ir/$(wasmdir)/control.wasm : dsp/control.dsp
+ir/$(wasmdir)/control.wasm : dsp/control.dsp | ir/$(wasmdir)
 	$(FAUST) -double -lang wasm -I dsp -i $(FAUSTOPTIONS) dsp/simulated_control.dsp -o $@
-
-# Specific rule to test 'enable/control' primitives that currently only work in scalar mode
-ir/$(wasmdir)/osc_enable.wasm : dsp/osc_enable.dsp
-	@echo "Can only be tested in scalar mode"
-	$(FAUST) -double -lang wasm -I dsp -i $< -o $@
 
 #########################################################################
 # rules for wast
 ir/$(wastdir)/%.ir: ir/$(wastdir)/%.js reference/%.ir
-	cd $(dir $<) && node --expose-wasm $(notdir $<) > $(notdir $@) || (rm -f $@; false)
+	$(call runnode,$<,$@)
 	$(COMPARE) $@ reference/$(notdir $@) -1 -part || (rm -f $@; false)
 
 ir/$(wastdir)/%.js : ir/$(wastdir)/%.wast
-	cat $(wastarch) | sed -e 's/mydsp/$(basename $(notdir $<))/g' | sed -e 's/DSP/$(basename $(notdir $<))/g' > $@.tmp
+	$(call wrapper,$(basename $(notdir $<)),$(wastarch)) > $@.tmp
 	mv $@.tmp $@
 
-ir/$(wastdir)/%.wast : dsp/%.dsp
+ir/$(wastdir)/%.wast : dsp/%.dsp | ir/$(wastdir)
 	$(FAUST) -double -lang wast -i $(FAUSTOPTIONS) $<  -o $@
-	wasm-as $@ -o $(patsubst %.wast,%.wasm,$@)
+	$(WASMAS) $@ -o $(patsubst %.wast,%.wasm,$@)
 
 # Specific rule to test 'control' primitive, using a 'fake' test...
-ir/$(wastdir)/control.wast : dsp/control.dsp
+ir/$(wastdir)/control.wast : dsp/control.dsp | ir/$(wastdir)
 	$(FAUST) -double -lang wast -i $(FAUSTOPTIONS) dsp/simulated_control.dsp -o $@
-	wasm-as $@ -o $(patsubst %.wast,%.wasm,$@)
-
-# Specific rule to test 'enable/control' primitives that currently only work in scalar mode
-ir/$(wastdir)/osc_enable.wast : dsp/osc_enable.dsp
-	@echo "Can only be tested in scalar mode"
-	$(FAUST) -double -lang wast -i  $< -o $@
-	wasm-as $@ -o $(patsubst %.wast,%.wasm,$@)
+	$(WASMAS) $@ -o $(patsubst %.wast,%.wasm,$@)
 

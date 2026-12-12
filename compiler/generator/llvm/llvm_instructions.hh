@@ -22,7 +22,7 @@
 #ifndef _LLVM_INSTRUCTIONS_H
 #define _LLVM_INSTRUCTIONS_H
 
-#ifdef WIN32
+#ifdef _WIN32
 #pragma warning(disable : 4624 4291 4141 4267)
 #endif
 
@@ -174,17 +174,22 @@ struct LLVMTypeHelper {
     virtual ~LLVMTypeHelper() {}
 
     // Value generation
+    // Integer constants must be built with their signedness: since LLVM 23,
+    // ConstantInt::get(Type*, uint64_t) no longer truncates the value, so a
+    // negative int (sign extended to 64 bits) gives an invalid 32 bits APInt
+    // (high bits set) in builds without assertions, which then crashes the x86
+    // code generator or is silently miscompiled on other targets.
     LLVMValue genInt1(int num)
     {
-        return llvm::ConstantInt::get(llvm::Type::getInt1Ty(fModule->getContext()), num);
+        return llvm::ConstantInt::get(llvm::Type::getInt1Ty(fModule->getContext()), num != 0);
     }
     LLVMValue genInt32(int num)
     {
-        return llvm::ConstantInt::get(llvm::Type::getInt32Ty(fModule->getContext()), num);
+        return llvm::ConstantInt::getSigned(llvm::Type::getInt32Ty(fModule->getContext()), num);
     }
     LLVMValue genInt64(int64_t num)
     {
-        return llvm::ConstantInt::get(llvm::Type::getInt64Ty(fModule->getContext()), num);
+        return llvm::ConstantInt::getSigned(llvm::Type::getInt64Ty(fModule->getContext()), num);
     }
     LLVMValue genFloat(float num)
     {
@@ -644,6 +649,32 @@ class LLVMInstVisitor : public InstVisitor, public LLVMTypeHelper {
         }
     }
 
+    /*
+        The [type, pointee type] of a variable. Each container has its own visitor, and a
+        constant table is declared with the class of its generator (the tables of the program),
+        so the visitor of a class that reads it has not seen its declaration: the table is then
+        the global variable of the shared module, and an array gives both types.
+     */
+    const std::pair<LLVMType, LLVMType>& getVarTypes(const std::string&  name,
+                                                     Address::AccessType access)
+    {
+        auto it = fVarTypes.find(name);
+        if (it == fVarTypes.end() &&
+            ((access & Address::kGlobal) || (access & Address::kStaticStruct))) {
+            LLVMGVar global = fModule->getGlobalVariable(name, true);
+            if (global) {
+                if (auto* array = llvm::dyn_cast<llvm::ArrayType>(global->getValueType())) {
+                    it = fVarTypes
+                             .emplace(name, std::make_pair(global->getValueType(),
+                                                           array->getElementType()))
+                             .first;
+                }
+            }
+        }
+        faustassert(it != fVarTypes.end());
+        return it->second;
+    }
+
     LLVMValue visitIndexedAddress(IndexedAddress* indexed_address, LLVMType& res_type)
     {
         NamedAddress* named_address = dynamic_cast<NamedAddress*>(indexed_address->fAddress);
@@ -654,11 +685,11 @@ class LLVMInstVisitor : public InstVisitor, public LLVMTypeHelper {
         Address::AccessType access = named_address->fAccess;
         std::string         name   = named_address->fName;
 
-        faustassert(fVarTypes.find(name) != fVarTypes.end());
+        const std::pair<LLVMType, LLVMType>& types = getVarTypes(name, access);
 
         LLVMValue load_ptr;
-        LLVMType  type1 = fVarTypes[name].first;
-        LLVMType  type2 = fVarTypes[name].second;
+        LLVMType  type1 = types.first;
+        LLVMType  type2 = types.second;
 
         if (access & Address::kStruct) {
             load_ptr = loadArrayAsPointer(loadStructField(name), type1);
@@ -722,13 +753,13 @@ class LLVMInstVisitor : public InstVisitor, public LLVMTypeHelper {
                 fCurValue = value;
             } else {
                 std::string name = named_address->fName;
-                faustassert(fVarTypes.find(name) != fVarTypes.end());
                 // We want to see array like [256 x float] as a float*
                 fCurValue =
-                    loadArrayAsPointer(value, fVarTypes[name].first, named_address->isVolatile());
+                    loadArrayAsPointer(value, getVarTypes(name, named_address->fAccess).first,
+                                       named_address->isVolatile());
             }
         } else if (indexed_address) {
-            faustassert(fVarTypes.find(indexed_address->getName()) != fVarTypes.end());
+            // visitIndexedAddress finds the types of the variable
             LLVMType  type     = nullptr;
             LLVMValue load_ptr = visitIndexedAddress(indexed_address, type);
             fCurValue          = MakeCreateLoad1(type, load_ptr);
@@ -972,14 +1003,27 @@ class LLVMInstVisitor : public InstVisitor, public LLVMTypeHelper {
             fCurValue = generateFunPolymorphicMinMax(fun_args[0], fun_args[1], kLT);
         } else if (checkMax(inst->fName) && fun_args.size() == 2) {
             fCurValue = generateFunPolymorphicMinMax(fun_args[0], fun_args[1], kGT);
+        } else if ((inst->fName == "fmodf" || inst->fName == "fmod") && fun_args.size() == 2 &&
+                   gGlobal->gFastMathLib == "") {
+            // 'frem' is the libm fmod, exactly, as the C/C++ compilers emit for fmod. The code
+            // generator expands it inline when it can (frintz, fsub and a sign copy for a
+            // divisor of 1 on AArch64) and calls fmod otherwise. Without fast-math flags
+            // (FAUST_LLVM_NO_FM) LLVM would keep a call to fmod as a call. A function library
+            // given with -fm keeps its own fmod.
+            fCurValue = fBuilder->CreateFRem(fun_args[0], fun_args[1]);
 #if LLVM_VERSION_MAJOR >= 8
             // LLVM unary intrinsic
         } else if (fUnaryIntrinsicTable.find(inst->fName) != fUnaryIntrinsicTable.end()) {
-            llvm::CallInst* call_inst =
+            llvm::Value* value_inst =
                 fBuilder->CreateUnaryIntrinsic(fUnaryIntrinsicTable[inst->fName], fun_args[0]);
-            AddAttributeAtIndex(call_inst, llvm::AttributeList::FunctionIndex,
-                                llvm::Attribute::Builtin);
-            fCurValue = call_inst;
+            llvm::CallInst* call_inst = llvm::dyn_cast<llvm::CallInst>(value_inst);
+            if (call_inst) {
+                AddAttributeAtIndex(call_inst, llvm::AttributeList::FunctionIndex,
+                                    llvm::Attribute::Builtin);
+            } else {
+                faustassert(false);
+            }
+            fCurValue = value_inst;
 
             // LLVM binary intrinsic
         } else if (fBinaryIntrinsicTable.find(inst->fName) != fBinaryIntrinsicTable.end()) {
@@ -1425,12 +1469,16 @@ class LLVMInstVisitor : public InstVisitor, public LLVMTypeHelper {
         } else {
             LLVMValue value = fBuilder->CreateBinOp(
                 (llvm::Instruction::BinaryOps)gBinOpTable[opcode]->fLLVMFloatInst, arg1, arg2);
-            llvm::Instruction* inst = llvm::cast<llvm::Instruction>(value);
-            if (!gGlobal->isOpt("FAUST_LLVM_NO_FM")) {
-                inst->setMetadata(llvm::LLVMContext::MD_fpmath, fBuilder->getDefaultFPMathTag());
-                inst->setFastMathFlags(fBuilder->getFastMathFlags());
+            // With two constant operands (fConst0 = 1.0f - 0.99f for si.smooth(0.99)), the
+            // IRBuilder folds the operation, in the type of the operands, into a constant:
+            // it is not an instruction and takes no flag.
+            if (llvm::Instruction* inst = llvm::dyn_cast<llvm::Instruction>(value)) {
+                if (!gGlobal->isOpt("FAUST_LLVM_NO_FM")) {
+                    inst->setMetadata(llvm::LLVMContext::MD_fpmath, fBuilder->getDefaultFPMathTag());
+                    inst->setFastMathFlags(fBuilder->getFastMathFlags());
+                }
             }
-            return inst;
+            return value;
         }
     }
 

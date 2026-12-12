@@ -33,6 +33,12 @@
 #include "simplify.hh"
 #include "xtended.hh"
 
+#include <chrono>
+#include <cstdlib>
+#include <functional>
+#include <unordered_map>
+#include <utility>
+
 ////////////////////////////////////////////////////////////////////////
 /**
  * propagate : box listOfSignal-> listOfSignal'
@@ -43,6 +49,234 @@
 ///////////////////////////////////////////////////////////////////////
 
 using namespace std;
+
+extern bool gTimingSwitch;
+
+// Why: the old propagation memoization used a hashconsed Tree key
+// tree(PROPAGATEPROPERTY, slotenv, path, box, listConvert(lsig)). That is correct, but on large
+// parallel structures (FFT512 measured avg_in ~= 684 for boxPar calls) the lookup itself builds a
+// huge temporary cons-list for every call, including cache hits. The remaining propagation time was
+// therefore dominated by key construction rather than by realPropagate().
+//
+// How: keep the same logical key, but store it as plain C++ data. Tree is CTree*, and Faust trees
+// are hash-consed, so pointer identity is the canonical equality we want. The hash only distributes
+// entries in the unordered_map; correctness still comes from PropagateMemoKey::operator== comparing
+// every field and every input signal exactly.
+struct PropagateMemoKey {
+    Tree    fSlotEnv;
+    Tree    fPath;
+    Tree    fBox;
+    siglist fInputs;
+
+    bool operator==(const PropagateMemoKey& other) const
+    {
+        return fSlotEnv == other.fSlotEnv && fPath == other.fPath && fBox == other.fBox &&
+               fInputs == other.fInputs;
+    }
+};
+
+struct PropagateMemoKeyHash {
+    static void combine(size_t& seed, size_t value)
+    {
+        seed ^= value + size_t(0x9e3779b97f4a7c15ULL) + (seed << 6) + (seed >> 2);
+    }
+
+    size_t operator()(const PropagateMemoKey& key) const
+    {
+        size_t seed = 0;
+        combine(seed, std::hash<Tree>{}(key.fSlotEnv));
+        combine(seed, std::hash<Tree>{}(key.fPath));
+        combine(seed, std::hash<Tree>{}(key.fBox));
+        combine(seed, std::hash<size_t>{}(key.fInputs.size()));
+        for (Tree input : key.fInputs) {
+            combine(seed, std::hash<Tree>{}(input));
+        }
+        return seed;
+    }
+};
+
+class PropagateMemo {
+    using Map = std::unordered_map<PropagateMemoKey, siglist, PropagateMemoKeyHash>;
+
+    Map fMap;
+
+   public:
+    bool get(const PropagateMemoKey& key, siglist& result)
+    {
+        auto it = fMap.find(key);
+        if (it == fMap.end()) {
+            return false;
+        }
+        result = it->second;
+        return true;
+    }
+
+    void set(PropagateMemoKey&& key, const siglist& result)
+    {
+        fMap.emplace(std::move(key), result);
+    }
+
+    void clear()
+    {
+        // Why: unordered_map::clear() destroys entries but may retain a large bucket array after a
+        // huge compilation. That would recreate the libfaust lifetime problem we explicitly want
+        // to avoid. How: swap with a fresh map at the outer scope boundary to release buckets too.
+        Map().swap(fMap);
+    }
+};
+
+static PropagateMemo gPropagateMemo;
+
+// The memo lives as long as one compilation : its entries point to the trees of the
+// compilation, deleted with it (global::destroy, libfaust compiles again in the same
+// process). It is cleared when a compilation starts and when it ends (global::init,
+// global::~global), never between two calls of boxPropagateSig : the evaluator calls it to
+// fold a pattern argument to a number, and an argument that grows by one node at every
+// level of a recursion would otherwise be propagated again in full at every level.
+void clearPropagateMemo()
+{
+    gPropagateMemo.clear();
+}
+
+// Why: -time showed the whole propagation phase, but not whether time was spent in useful
+// propagation rules or in memoization overhead. This distinction matters for FFT-like programs
+// where large boxPar inputs can make key construction dominate. How: when both -time and the
+// FAUST_PROPAGATE_PROFILE environment variable are enabled, accumulate per-box-kind call counts,
+// cache hits/misses, inclusive wrapper time, inclusive realPropagate time, and average input arity.
+// The profile is diagnostic only and is completely off on normal compiler runs.
+struct PropagateProfileEntry {
+    size_t calls        = 0;
+    size_t hits         = 0;
+    size_t misses       = 0;
+    size_t inputSignals = 0;
+    double totalTime    = 0;
+    double realTime     = 0;
+};
+
+enum PropagateProfileKind {
+    kPropAtom,
+    kPropWireCutSlot,
+    kPropPrim,
+    kPropUI,
+    kPropGroup,
+    kPropSeq,
+    kPropPar,
+    kPropSplit,
+    kPropMerge,
+    kPropRec,
+    kPropRoute,
+    kPropSymbolic,
+    kPropExtended,
+    kPropOther,
+    kPropCount
+};
+
+static PropagateProfileEntry gPropagateProfile[kPropCount];
+
+static bool propagateProfileSwitch()
+{
+    static bool enabled = getenv("FAUST_PROPAGATE_PROFILE") != nullptr;
+    return enabled;
+}
+
+static const char* propagateProfileName(int kind)
+{
+    static const char* names[kPropCount] = {"atom",  "wire/cut/slot", "prim",    "ui",    "group",
+                                            "seq",   "par",           "split",   "merge", "rec",
+                                            "route", "symbolic",      "xtended", "other"};
+    return names[kind];
+}
+
+static double profileSecond()
+{
+    using clock = std::chrono::steady_clock;
+    return std::chrono::duration<double>(clock::now().time_since_epoch()).count();
+}
+
+static int classifyPropagateBox(Tree box)
+{
+    int    i;
+    double r;
+    prim0  p0;
+    prim1  p1;
+    prim2  p2;
+    prim3  p3;
+    prim4  p4;
+    prim5  p5;
+    Tree   t1, t2, t3, ff, label, cur, min, max, step, type, name, file, slot, body, chan;
+
+    if (getUserData(box)) {
+        return kPropExtended;
+    } else if (isBoxInt(box, &i) || isBoxReal(box, &r) || isBoxWaveform(box) ||
+               isBoxFConst(box, type, name, file) || isBoxFVar(box, type, name, file) ||
+               isBoxEnvironment(box)) {
+        return kPropAtom;
+    } else if (isBoxCut(box) || isBoxWire(box) || isBoxSlot(box)) {
+        return kPropWireCutSlot;
+    } else if (isBoxPrim0(box, &p0) || isBoxPrim1(box, &p1) || isBoxPrim2(box, &p2) ||
+               isBoxPrim3(box, &p3) || isBoxPrim4(box, &p4) || isBoxPrim5(box, &p5) ||
+               isBoxFFun(box, ff)) {
+        return kPropPrim;
+    } else if (isBoxButton(box, label) || isBoxCheckbox(box, label) ||
+               isBoxVSlider(box, label, cur, min, max, step) ||
+               isBoxHSlider(box, label, cur, min, max, step) ||
+               isBoxNumEntry(box, label, cur, min, max, step) ||
+               isBoxVBargraph(box, label, min, max) || isBoxHBargraph(box, label, min, max) ||
+               isBoxSoundfile(box, label, chan)) {
+        return kPropUI;
+    } else if (isBoxVGroup(box, label, t1) || isBoxHGroup(box, label, t1) ||
+               isBoxTGroup(box, label, t1)) {
+        return kPropGroup;
+    } else if (isBoxSeq(box, t1, t2)) {
+        return kPropSeq;
+    } else if (isBoxPar(box, t1, t2)) {
+        return kPropPar;
+    } else if (isBoxSplit(box, t1, t2)) {
+        return kPropSplit;
+    } else if (isBoxMerge(box, t1, t2)) {
+        return kPropMerge;
+    } else if (isBoxRec(box, t1, t2)) {
+        return kPropRec;
+    } else if (isBoxRoute(box, t1, t2, t3)) {
+        return kPropRoute;
+    } else if (isBoxSymbolic(box, slot, body)) {
+        return kPropSymbolic;
+    } else {
+        return kPropOther;
+    }
+}
+
+static void resetPropagateProfile()
+{
+    for (auto& entry : gPropagateProfile) {
+        entry = PropagateProfileEntry();
+    }
+}
+
+static void printPropagateProfile()
+{
+    size_t totalCalls = 0;
+    for (const auto& entry : gPropagateProfile) {
+        totalCalls += entry.calls;
+    }
+    if (totalCalls < 1000) {
+        return;
+    }
+
+    cerr << "\npropagation profile by box kind\n";
+    cerr << "kind\tcalls\thits\tmisses\ttotal_s\treal_s\toverhead_s\tavg_in\n";
+    for (int i = 0; i < kPropCount; ++i) {
+        const auto& entry = gPropagateProfile[i];
+        if (entry.calls == 0) {
+            continue;
+        }
+        double avgIn    = double(entry.inputSignals) / double(entry.calls);
+        double overhead = entry.totalTime - entry.realTime;
+        cerr << propagateProfileName(i) << '\t' << entry.calls << '\t' << entry.hits << '\t'
+             << entry.misses << '\t' << entry.totalTime << '\t' << entry.realTime << '\t'
+             << overhead << '\t' << avgIn << '\n';
+    }
+}
 
 // Private Implementation
 //------------------------
@@ -128,18 +362,6 @@ static siglist listConcat(const siglist& a, const siglist& b)
     return r;
 }
 
-/**
- * Convert a tree list of signals into an stl vector of signals
- */
-static void treelist2siglist(Tree l, siglist& r)
-{
-    r.clear();
-    while (!isNil(l)) {
-        r.push_back(hd(l));
-        l = tl(l);
-    }
-}
-
 static siglist listLift(const siglist& l)
 {
     int     n = (int)l.size();
@@ -149,35 +371,6 @@ static siglist listLift(const siglist& l)
         r[i] = lift(l[i]);
     }
     return r;
-}
-
-/**
- * Store the propagation result as a property of the arguments tuplet.
- *
- * @param args propagation arguments
- * @param value propagation result
- */
-static void setPropagateProperty(Tree args, const siglist& lsig)
-{
-    setProperty(args, tree(gGlobal->PROPAGATEPROPERTY), listConvert(lsig));
-}
-
-/**
- * Retreive the propagation result as a property of the arguments tuplet.
- *
- * @param args propagation arguments
- * @param lsig the propagation result if any
- * @return true if a propagation result was stored
- */
-static bool getPropagateProperty(Tree args, siglist& lsig)
-{
-    Tree value;
-    if (getProperty(args, tree(gGlobal->PROPAGATEPROPERTY), value)) {
-        treelist2siglist(value, lsig);
-        return true;
-    } else {
-        return false;
-    }
 }
 
 /**
@@ -193,6 +386,40 @@ static siglist realPropagate(Tree slotenv, Tree path, Tree box, const siglist& l
 
 // Collect the leaf numbers of tree l into vector v.
 // return true if l is a number or a parallel tree of numbers.
+/**
+ * The primitive that a foreign function declares, or nullptr.
+ *
+ * The six hyperbolic functions have no word in the language : a program reaches them by
+ * declaring the C function, as maths.lib does :
+ *
+ *     tanh = ffunction(float tanhf|tanh|tanhl (float), <math.h>, "");
+ *
+ * Such a declaration is the primitive, and not a function the compiler knows nothing of,
+ * exactly when the call that the primitive emits is the call that the declaration asks for :
+ * the name declared for the precision of the compilation is the name of the primitive with
+ * the suffix of this precision (tanhf in single precision), the header is the one of the C
+ * library, no library is to be linked, and the function takes one real and gives a real.
+ * Any other declaration stays a foreign function.
+ */
+static xtended* hyperbolicPrimitive(Tree ff)
+{
+    if (ffarity(ff) != 1 || ffrestype(ff) != kReal || ffargtype(ff, 0) != kReal) {
+        return nullptr;
+    }
+    const string incfile = ffincfile(ff);
+    if ((incfile != "<math.h>" && incfile != "<cmath>") || string(fflibfile(ff)) != "\"\"") {
+        return nullptr;
+    }
+    const string funname = ffname(ff);
+    for (xtended* xt : {gGlobal->gSinhPrim, gGlobal->gCoshPrim, gGlobal->gTanhPrim,
+                        gGlobal->gAsinhPrim, gGlobal->gAcoshPrim, gGlobal->gAtanhPrim}) {
+        if (funname == xt->sname() + isuffix()) {
+            return xt;
+        }
+    }
+    return nullptr;
+}
+
 static bool isIntTree(Tree l, vector<int>& v)
 {
     int    n;
@@ -265,7 +492,9 @@ static siglist realPropagate(Tree slotenv, Tree path, Tree box, const siglist& l
     else if (isBoxWaveform(box)) {
         faustassert(lsig.size() == 0);
         const tvec br = box->branches();
-        return listConcat(makeList(sigInt(int(br.size()))), makeList(sigWaveform(br)));
+        siglist   size    = makeList(sigInt(int(br.size())));
+        siglist   content = makeList(sigWaveform(br));
+        return listConcat(size, content);
     }
 
     else if (isBoxFConst(box, type, name, file)) {
@@ -331,7 +560,9 @@ static siglist realPropagate(Tree slotenv, Tree path, Tree box, const siglist& l
             if (gGlobal->gEnableFlag) {
                 // special case for sigEnable that requires a transformation
                 // enable(X,Y) -> sigControl(X*Y, Y!=0)
-                return makeList(sigControl(sigMul(lsig[0], lsig[1]), sigNE(lsig[1], sigReal(0.0))));
+                Tree prod = sigMul(lsig[0], lsig[1]);
+                Tree cond = sigNE(lsig[1], sigReal(0.0));
+                return makeList(sigControl(prod, cond));
             } else {
                 // If gEnableFlag is false we replace enable by a simple multiplication
                 return makeList(sigMul(lsig[0], lsig[1]));
@@ -371,6 +602,9 @@ static siglist realPropagate(Tree slotenv, Tree path, Tree box, const siglist& l
 
     else if (isBoxFFun(box, ff)) {
         faustassert(int(lsig.size()) == ffarity(ff));
+        if (xtended* xt = hyperbolicPrimitive(ff)) {
+            return makeList(xt->computeSigOutput(lsig));
+        }
         return makeList(sigFFun(ff, listConvert(lsig)));
     }
 
@@ -421,7 +655,9 @@ static siglist realPropagate(Tree slotenv, Tree path, Tree box, const siglist& l
         lsig2[1] = sigSoundfileRate(soundfile, part);
 
         // compute bound limited read index : int(max(0, min(ridx,length-1)))
-        Tree ridx = sigMax(sigInt(0), sigMin(lsig[1], sigSub(lsig2[0], sigInt(1))));
+        Tree zero = sigInt(0);
+        Tree last = sigMin(lsig[1], sigSub(lsig2[0], sigInt(1)));
+        Tree ridx = sigMax(zero, last);
         for (int i1 = 0; i1 < c; i1++) {
             lsig2[i1 + 2] = sigSoundfileBuffer(soundfile, sigInt(i1), part, ridx);
         }
@@ -460,8 +696,9 @@ static siglist realPropagate(Tree slotenv, Tree path, Tree box, const siglist& l
         getBoxType(t2, &in2, &out2);
 
         // No restriction in connection
-        return listConcat(propagate(slotenv, path, t1, listRange(lsig, 0, in1)),
-                          propagate(slotenv, path, t2, listRange(lsig, in1, in1 + in2)));
+        siglist l1 = propagate(slotenv, path, t1, listRange(lsig, 0, in1));
+        siglist l2 = propagate(slotenv, path, t2, listRange(lsig, in1, in1 + in2));
+        return listConcat(l1, l2);
     }
 
     else if (isBoxSplit(box, t1, t2)) {
@@ -583,14 +820,34 @@ siglist propagate(Tree slotenv, Tree path, Tree box, const siglist& lsig)
 {
     FAUST_STATS_DO(gGlobal->gStats.fPropagateCalls++);
 
-    Tree    args = tree(gGlobal->PROPAGATEPROPERTY, slotenv, path, box, listConvert(lsig));
-    siglist result;
-    if (!getPropagateProperty(args, result)) {
+    int    profileKind  = kPropOther;
+    double profileStart = 0;
+    if (gTimingSwitch && propagateProfileSwitch()) {
+        profileKind  = classifyPropagateBox(box);
+        profileStart = profileSecond();
+        gPropagateProfile[profileKind].calls++;
+        gPropagateProfile[profileKind].inputSignals += lsig.size();
+    }
+
+    PropagateMemoKey key{slotenv, path, box, lsig};
+    siglist          result;
+    if (!gPropagateMemo.get(key, result)) {
         FAUST_STATS_DO(gGlobal->gStats.fPropagateCacheMisses++);
-        result = realPropagate(slotenv, path, box, lsig);
-        setPropagateProperty(args, result);
+        double realStart = (gTimingSwitch && propagateProfileSwitch()) ? profileSecond() : 0;
+        result           = realPropagate(slotenv, path, box, lsig);
+        if (gTimingSwitch && propagateProfileSwitch()) {
+            gPropagateProfile[profileKind].misses++;
+            gPropagateProfile[profileKind].realTime += profileSecond() - realStart;
+        }
+        gPropagateMemo.set(std::move(key), result);
     } else {
         FAUST_STATS_DO(gGlobal->gStats.fPropagateCacheHits++);
+        if (gTimingSwitch && propagateProfileSwitch()) {
+            gPropagateProfile[profileKind].hits++;
+        }
+    }
+    if (gTimingSwitch && propagateProfileSwitch()) {
+        gPropagateProfile[profileKind].totalTime += profileSecond() - profileStart;
     }
     // cerr << "propagate in " << boxpp(box) << endl;
     // for (int i = 0; i < lsig.size(); i++) { cerr << " -> signal " << i << " : " << *(lsig[i]) <<
@@ -618,5 +875,12 @@ siglist makeSigInputList(int n)
 
 Tree boxPropagateSig(Tree path, Tree box, const siglist& lsig)
 {
-    return listConvert(propagate(gGlobal->nil, path, box, lsig));
+    if (gTimingSwitch && propagateProfileSwitch()) {
+        resetPropagateProfile();
+    }
+    Tree result = listConvert(propagate(gGlobal->nil, path, box, lsig));
+    if (gTimingSwitch && propagateProfileSwitch()) {
+        printPropagateProfile();
+    }
+    return result;
 }

@@ -22,10 +22,43 @@
 #ifndef _JULIA_INSTRUCTIONS_H
 #define _JULIA_INSTRUCTIONS_H
 
+#include <regex>
+#include <set>
+#include <sstream>
 #include <string>
 
 #include "struct_manager.hh"
 #include "text_instructions.hh"
+
+// Julia has no INFINITY: the non-finite literals are Inf32 and NaN32 for Float32, Inf and
+// NaN for Float64. checkFloat and checkDouble print the C macro, which is undefined in Julia,
+// and lose the sign of -inf.
+inline std::string juliaFloat(float val)
+{
+    if (std::isnan(val)) {
+        return "NaN32";
+    }
+    if (std::isinf(val)) {
+        return (val < 0) ? "-Inf32" : "Inf32";
+    }
+    return T(val);
+}
+
+inline std::string juliaDouble(double val)
+{
+    if (std::isnan(val)) {
+        return "NaN";
+    }
+    if (std::isinf(val)) {
+        return (val < 0) ? "-Inf" : "Inf";
+    }
+    return T(val);
+}
+
+inline std::string juliaReal(double val)
+{
+    return (strcmp(ifloat(), "float") == 0) ? juliaFloat(float(val)) : juliaDouble(val);
+}
 
 // Visitor used to initialize array fields into the DSP structure
 struct JuliaInitFieldsVisitor : public DispatchVisitor {
@@ -36,6 +69,14 @@ struct JuliaInitFieldsVisitor : public DispatchVisitor {
 
     virtual void visit(DeclareVarInst* inst)
     {
+        // A soundfile field starts with the default sound (one silent channel),
+        // replaced later by 'addSoundfile!' in buildUserInterface!
+        if (inst->fType->getType() == Typed::kSound_ptr) {
+            tab(fTab, *fOut);
+            inst->fAddress->accept(this);
+            *fOut << " = defaultsound(T)";
+            return;
+        }
         ArrayTyped* array_type = dynamic_cast<ArrayTyped*>(inst->fType);
         if (array_type) {
             tab(fTab, *fOut);
@@ -84,7 +125,7 @@ struct JuliaInitFieldsVisitor : public DispatchVisitor {
     {
         char sep = '[';
         for (size_t i = 0; i < inst->fNumTable.size(); i++) {
-            *fOut << sep << checkFloat(inst->fNumTable[i]);
+            *fOut << sep << juliaFloat(inst->fNumTable[i]);
             sep = ',';
         }
         *fOut << ']';
@@ -94,7 +135,7 @@ struct JuliaInitFieldsVisitor : public DispatchVisitor {
     {
         char sep = '[';
         for (size_t i = 0; i < inst->fNumTable.size(); i++) {
-            *fOut << sep << checkDouble(inst->fNumTable[i]);
+            *fOut << sep << juliaDouble(inst->fNumTable[i]);
             sep = ',';
         }
         *fOut << ']';
@@ -103,6 +144,9 @@ struct JuliaInitFieldsVisitor : public DispatchVisitor {
 
 class JuliaInstVisitor : public TextInstVisitor {
    private:
+    // Whether the arguments of the function being declared have the type parameter T
+    bool fFunUsesT = true;
+
     /*
      Global functions names table as a static variable in the visitor
      so that each function prototype is generated as most once in the module.
@@ -113,6 +157,9 @@ class JuliaInstVisitor : public TextInstVisitor {
     std::map<std::string, std::string> gPolyMathLibTable;
 
     bool fMutateFun;
+
+    // Locals already given a type in the function being generated
+    std::set<std::string> fDeclaredLocals;
 
     std::string cast2FAUSTFLOAT(const std::string& str) { return "FAUSTFLOAT(" + str + ")"; }
 
@@ -195,7 +242,7 @@ class JuliaInstVisitor : public TextInstVisitor {
         gFunctionSymbolTable["acosh"] = true;
         gFunctionSymbolTable["asinh"] = true;
         gFunctionSymbolTable["atanh"] = true;
-        gFunctionSymbolTable["coshf"] = true;
+        gFunctionSymbolTable["cosh"]  = true;
         gFunctionSymbolTable["sinh"]  = true;
         gFunctionSymbolTable["tanh"]  = true;
 
@@ -239,32 +286,32 @@ class JuliaInstVisitor : public TextInstVisitor {
         gPolyMathLibTable["min_f"] = "min";
 
         gPolyMathLibTable["fabsf"]      = "abs";
-        gPolyMathLibTable["acosf"]      = "acos";
-        gPolyMathLibTable["asinf"]      = "asin";
+        gPolyMathLibTable["acosf"]      = "faust_acos";
+        gPolyMathLibTable["asinf"]      = "faust_asin";
         gPolyMathLibTable["atanf"]      = "atan";
         gPolyMathLibTable["atan2f"]     = "atan";
         gPolyMathLibTable["ceilf"]      = "ceil";
         gPolyMathLibTable["cosf"]       = "cos";
         gPolyMathLibTable["expf"]       = "exp";
         gPolyMathLibTable["exp2f"]      = "exp2";
-        gPolyMathLibTable["exp10f"]     = "exp10f";
+        gPolyMathLibTable["exp10f"]     = "exp10";
         gPolyMathLibTable["floorf"]     = "floor";
         gPolyMathLibTable["fmodf"]      = "mod";
-        gPolyMathLibTable["logf"]       = "log";
-        gPolyMathLibTable["log2f"]      = "log2";
-        gPolyMathLibTable["log10f"]     = "log10";
+        gPolyMathLibTable["logf"]       = "faust_log";
+        gPolyMathLibTable["log2f"]      = "faust_log2";
+        gPolyMathLibTable["log10f"]     = "faust_log10";
         gPolyMathLibTable["powf"]       = "pow";
         gPolyMathLibTable["remainderf"] = "remainder";
         gPolyMathLibTable["rintf"]      = "rint";
-        gPolyMathLibTable["roundf"]     = "round";
+        gPolyMathLibTable["roundf"]     = "faust_round";
         gPolyMathLibTable["sinf"]       = "sin";
-        gPolyMathLibTable["sqrtf"]      = "sqrt";
+        gPolyMathLibTable["sqrtf"]      = "faust_sqrt";
         gPolyMathLibTable["tanf"]       = "tan";
 
         // Hyperbolic
-        gPolyMathLibTable["acoshf"] = "acosh";
+        gPolyMathLibTable["acoshf"] = "faust_acosh";
         gPolyMathLibTable["asinhf"] = "asinh";
-        gPolyMathLibTable["atanhf"] = "atanh";
+        gPolyMathLibTable["atanhf"] = "faust_atanh";
         gPolyMathLibTable["coshf"]  = "cosh";
         gPolyMathLibTable["sinhf"]  = "sinh";
         gPolyMathLibTable["tanhf"]  = "tanh";
@@ -278,8 +325,8 @@ class JuliaInstVisitor : public TextInstVisitor {
         gPolyMathLibTable["min_"] = "min";
 
         gPolyMathLibTable["fabs"]      = "abs";
-        gPolyMathLibTable["acos"]      = "acos";
-        gPolyMathLibTable["asin"]      = "asin";
+        gPolyMathLibTable["acos"]      = "faust_acos";
+        gPolyMathLibTable["asin"]      = "faust_asin";
         gPolyMathLibTable["atan"]      = "atan";
         gPolyMathLibTable["atan2"]     = "atan";
         gPolyMathLibTable["ceil"]      = "ceil";
@@ -289,21 +336,21 @@ class JuliaInstVisitor : public TextInstVisitor {
         gPolyMathLibTable["exp10"]     = "exp10";
         gPolyMathLibTable["floor"]     = "floor";
         gPolyMathLibTable["fmod"]      = "mod";
-        gPolyMathLibTable["log"]       = "log";
-        gPolyMathLibTable["log2"]      = "log2";
-        gPolyMathLibTable["log10"]     = "log10";
+        gPolyMathLibTable["log"]       = "faust_log";
+        gPolyMathLibTable["log2"]      = "faust_log2";
+        gPolyMathLibTable["log10"]     = "faust_log10";
         gPolyMathLibTable["pow"]       = "pow";
         gPolyMathLibTable["remainder"] = "remainder";
         gPolyMathLibTable["rint"]      = "rint";
-        gPolyMathLibTable["round"]     = "round";
+        gPolyMathLibTable["round"]     = "faust_round";
         gPolyMathLibTable["sin"]       = "sin";
-        gPolyMathLibTable["sqrt"]      = "sqrt";
+        gPolyMathLibTable["sqrt"]      = "faust_sqrt";
         gPolyMathLibTable["tan"]       = "tan";
 
         // Hyperbolic
-        gPolyMathLibTable["acosh"] = "acosh";
+        gPolyMathLibTable["acosh"] = "faust_acosh";
         gPolyMathLibTable["asinh"] = "asinh";
-        gPolyMathLibTable["atanh"] = "atanh";
+        gPolyMathLibTable["atanh"] = "faust_atanh";
         gPolyMathLibTable["cosh"]  = "cosh";
         gPolyMathLibTable["sinh"]  = "sinh";
         gPolyMathLibTable["tanh"]  = "tanh";
@@ -379,10 +426,10 @@ class JuliaInstVisitor : public TextInstVisitor {
                 break;
         }
         *fOut << name << "ui_interface, " << quote(inst->fLabel) << ", :" << inst->fZone << ", "
-              << cast2FAUSTFLOAT(checkReal(inst->fInit)) << ", "
-              << cast2FAUSTFLOAT(checkReal(inst->fMin)) << ", "
-              << cast2FAUSTFLOAT(checkReal(inst->fMax)) << ", "
-              << cast2FAUSTFLOAT(checkReal(inst->fStep)) << ")";
+              << cast2FAUSTFLOAT(juliaReal(inst->fInit)) << ", "
+              << cast2FAUSTFLOAT(juliaReal(inst->fMin)) << ", "
+              << cast2FAUSTFLOAT(juliaReal(inst->fMax)) << ", "
+              << cast2FAUSTFLOAT(juliaReal(inst->fStep)) << ")";
         EndLine(' ');
     }
 
@@ -398,20 +445,25 @@ class JuliaInstVisitor : public TextInstVisitor {
                 break;
         }
         *fOut << name << "ui_interface, " << quote(inst->fLabel) << ", :" << inst->fZone << ", "
-              << cast2FAUSTFLOAT(checkReal(inst->fMin)) << ", "
-              << cast2FAUSTFLOAT(checkReal(inst->fMax)) << ")";
+              << cast2FAUSTFLOAT(juliaReal(inst->fMin)) << ", "
+              << cast2FAUSTFLOAT(juliaReal(inst->fMax)) << ")";
         EndLine(' ');
     }
 
     virtual void visit(AddSoundfileInst* inst)
     {
-        // Not supported for now
-        throw faustexception("ERROR : 'soundfile' primitive not yet supported for Julia\n");
+        *fOut << "addSoundfile!(ui_interface, " << quote(inst->fLabel) << ", "
+              << quote(inst->fURL) << ", :" << inst->fSFZone << ")";
+        EndLine(' ');
     }
 
     virtual void visit(Int32NumInst* inst) { *fOut << "Int32(" << inst->fNum << ")"; }
 
     virtual void visit(Int64NumInst* inst) { *fOut << "Int64(" << inst->fNum << ")"; }
+
+    virtual void visit(FloatNumInst* inst) { *fOut << juliaFloat(inst->fNum); }
+
+    virtual void visit(DoubleNumInst* inst) { *fOut << juliaDouble(inst->fNum); }
 
     virtual void visit(Int32ArrayNumInst* inst)
     {
@@ -427,7 +479,7 @@ class JuliaInstVisitor : public TextInstVisitor {
     {
         char sep = '[';
         for (size_t i = 0; i < inst->fNumTable.size(); i++) {
-            *fOut << sep << checkFloat(inst->fNumTable[i]);
+            *fOut << sep << juliaFloat(inst->fNumTable[i]);
             sep = ',';
         }
         *fOut << ']';
@@ -437,7 +489,7 @@ class JuliaInstVisitor : public TextInstVisitor {
     {
         char sep = '[';
         for (size_t i = 0; i < inst->fNumTable.size(); i++) {
-            *fOut << sep << checkDouble(inst->fNumTable[i]);
+            *fOut << sep << juliaDouble(inst->fNumTable[i]);
             sep = ',';
         }
         *fOut << ']';
@@ -466,18 +518,44 @@ class JuliaInstVisitor : public TextInstVisitor {
 
     virtual void visit(DeclareVarInst* inst)
     {
-        if (inst->fAddress->isStaticStruct()) {
-            *fOut << fTypeManager->generateType(inst->fType, inst->getName());
-            // Allocation is actually done in JuliaInitFieldsVisitor
+        const std::string name = inst->getName();
+        ArrayTyped*       array_typed = dynamic_cast<ArrayTyped*>(inst->fType);
+
+        // A sized local array with no initializer needs storage in Julia:
+        // a non-escaping MVector can be stack allocated.
+        std::string local_array;
+        if (inst->fAddress->isStack() && !inst->fValue && array_typed && array_typed->fSize > 0) {
+            local_array = "MVector{" + std::to_string(array_typed->fSize) + "," +
+                          fTypeManager->generateType(array_typed->fType) + "}";
+        }
+
+        // Julia scopes a local to its whole function, and rejects a second
+        // type declaration for the same name. Vector mode declares `vsize`
+        // and `i` in sibling blocks that C treats as separate scopes and
+        // Julia does not, so only the first declaration carries the type.
+        // Struct fields are each declared once, and always carry their type.
+        bool is_field = inst->fAddress->isStruct() || inst->fAddress->isStaticStruct();
+        if (!is_field && !fDeclaredLocals.insert(name).second) {
+            *fOut << name;
+        } else if (!local_array.empty()) {
+            *fOut << name << "::" << local_array;
         } else {
-            *fOut << fTypeManager->generateType(inst->fType, inst->getName());
-            if (inst->fValue) {
-                *fOut << " = ";
-                inst->fValue->accept(this);
-            }
+            *fOut << fTypeManager->generateType(inst->fType, name);
+        }
+
+        if (inst->fAddress->isStaticStruct()) {
+            // Allocation is actually done in JuliaInitFieldsVisitor
+        } else if (inst->fValue) {
+            *fOut << " = ";
+            inst->fValue->accept(this);
+        } else if (!local_array.empty()) {
+            *fOut << " = " << local_array << "(undef)";
         }
         EndLine(' ');
     }
+
+    /** Forget the locals of the function just generated. */
+    void clearDeclaredLocals() { fDeclaredLocals.clear(); }
 
     virtual void visitAux(RetInst* inst, bool gen_empty)
     {
@@ -508,8 +586,15 @@ class JuliaInstVisitor : public TextInstVisitor {
             gFunctionSymbolTable[inst->fName] = true;
         }
 
-        *fOut << "function " << inst->fName;
+        // The arguments first, to know whether one of them has the type parameter T: a
+        // function of integers (mydsp_faustpower3_i) declaring an unused T makes Julia warn
+        std::ostream*     out = fOut;
+        std::stringstream args;
+        fOut = &args;
         generateFunDefArgs(inst);
+        fOut      = out;
+        fFunUsesT = std::regex_search(args.str(), std::regex("\\bT\\b"));
+        *fOut << "function " << inst->fName << args.str();
         generateFunDefBody(inst);
     }
 
@@ -529,11 +614,12 @@ class JuliaInstVisitor : public TextInstVisitor {
 
     virtual void generateFunDefBody(DeclareFunInst* inst)
     {
+        const char* where = fFunUsesT ? ") where {T}" : ")";
         if (inst->fCode->fCode.size() == 0) {
-            *fOut << ") where {T}" << std::endl;  // Pure prototype
+            *fOut << where << std::endl;  // Pure prototype
         } else {
             // Function body
-            *fOut << ") where {T}";
+            *fOut << where;
             fTab++;
             tab(fTab, *fOut);
             inst->fCode->accept(this);
@@ -558,24 +644,56 @@ class JuliaInstVisitor : public TextInstVisitor {
     */
     virtual void visit(IndexedAddress* indexed)
     {
-        indexed->fAddress->accept(this);
         DeclareStructTypeInst* struct_type = isStructType(indexed->getName());
         if (struct_type) {
+            indexed->fAddress->accept(this);
             Int32NumInst* field_index = static_cast<Int32NumInst*>(indexed->getIndex());
             *fOut << "." << struct_type->fType->getName(field_index->fNum);
+            return;
+        }
+
+        // `inputs`/`outputs` arrive as an AbstractMatrix, one column per
+        // channel: indexing them selects a channel, which has to stay a view
+        // on the caller's buffer (`outputs[:, 1]` would copy). Everything
+        // else is an ordinary vector.
+        bool is_channel = isIOMatrix(indexed);
+        if (is_channel) {
+            *fOut << "@view ";
+        }
+        indexed->fAddress->accept(this);
+        *fOut << (is_channel ? "[:, " : "[");
+        // Julia arrays start at 1
+        Int32NumInst* field_index = dynamic_cast<Int32NumInst*>(indexed->getIndex());
+        if (field_index) {
+            *fOut << (field_index->fNum + 1) << "]";
         } else {
-            *fOut << "[";
-            Int32NumInst* field_index = dynamic_cast<Int32NumInst*>(indexed->getIndex());
-            // Julia arrays start at 1
-            if (field_index) {
-                *fOut << (field_index->fNum + 1) << "]";
-            } else {
-                indexed->getIndex()->accept(this);
-                *fOut << "+1]";
-            }
+            indexed->getIndex()->accept(this);
+            *fOut << "+1]";
         }
     }
 
+    /**
+     * Whether this address selects a channel of the `inputs`/`outputs` matrix
+     * received by `compute!`.
+     */
+    static bool isIOMatrix(IndexedAddress* indexed)
+    {
+        const std::string name = indexed->getName();
+        return indexed->fAddress->isFunArgs() && (name == "inputs" || name == "outputs");
+    }
+
+    virtual void visit(LabelInst* inst)
+    {
+        // Labels are written as C comments: "/* Main loop */" => "# Main loop"
+        std::string label = inst->fLabel;
+        if (startWith(label, "/* ") && endWith(label, " */")) {
+            label = label.substr(3, label.size() - 6);
+        }
+        *fOut << "# " << label;
+        tab(fTab, *fOut);
+    }
+
+    // Pointer aliases are removed beforehand (see gRemoveVarAddress in compileJulia)
     virtual void visit(LoadVarAddressInst* inst) { faustassert(false); }
 
     virtual void visit(StoreVarInst* inst)
@@ -588,9 +706,18 @@ class JuliaInstVisitor : public TextInstVisitor {
 
     virtual void visit(::CastInst* inst)
     {
+        if (isPtrType(inst->fType->getType())) {
+            // The soundfile 'void*' buffers are already typed as Vector{Vector{T}}
+            inst->fInst->accept(this);
+            return;
+        }
         if (isIntType(inst->fType->getType())) {
-            *fOut << "trunc(";
+            // Saturating, see faust_trunc in the code container
+            *fOut << "faust_trunc(";
             *fOut << fTypeManager->generateType(inst->fType) << ", ";
+        } else if (inst->fType->getType() == Typed::kDouble) {
+            // Explicit FIR double casts can differ from the DSP sample type T.
+            *fOut << "Float64(";
         } else {
             *fOut << fTypeManager->generateType(inst->fType) << "(";
         }
@@ -650,17 +777,21 @@ class JuliaInstVisitor : public TextInstVisitor {
             return;
         }
 
-        *fOut << "for ";
-        fFinishLine = false;
+        // A while loop, not a `for ... in range`. This is a C-style loop
+        // (init, condition, increment) whose variable is read *after* it ends
+        // -- vector mode uses the final `vindex` to know where the remaining
+        // frames begin. A Julia `for v = range` binds a fresh `v` scoped to
+        // the loop and leaves the outer one untouched, which would silently
+        // send the remainder block back to frame 0.
         inst->fInit->accept(this);
-        *fOut << ":";
+        *fOut << "while ";
+        fFinishLine = false;
         inst->fEnd->accept(this);
-        *fOut << "; ";
-        inst->fIncrement->accept(this);
         fFinishLine = true;
         fTab++;
         tab(fTab, *fOut);
         inst->fCode->accept(this);
+        inst->fIncrement->accept(this);
         fTab--;
         back(1, *fOut);
         *fOut << "end";

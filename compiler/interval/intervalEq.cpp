@@ -1,4 +1,4 @@
-/* Copyright 2023 Yann ORLAREY
+/* Copyright 2020-2026 Yann Orlarey, Agathe Herrou, Stéphane Letz
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -19,20 +19,20 @@
 #include "check.hh"
 #include "interval_algebra.hh"
 #include "interval_def.hh"
+#include "directed_rounding.hh"
 
 namespace itv {
 //------------------------------------------------------------------------------------------
 // Interval Eq
 // interval Eq(const interval& x, const interval& y);
-// void testEq();
 
-static double myEq(double x, double y)
+// Numeric kernel: enclose comparison after target operand conversions.
+// Normalize widened integers before deciding a predicate.
+// Empty stays empty; a nonempty result is integer zero, one or both.
+interval interval_algebra::numericEq(const interval& xInput, const interval& yInput) const
 {
-    return (x == y);
-}
-
-interval interval_algebra::Eq(const interval& x, const interval& y)
-{
+    // Compare target values after integer widening and any implicit float cast.
+    const auto [x, y] = detail::comparisonOperands(xInput, yInput);
     // boolean value => precision 0
     if (x.isEmpty() || y.isEmpty()) {
         return empty();
@@ -44,19 +44,5 @@ interval interval_algebra::Eq(const interval& x, const interval& y)
         return interval{0, 0, 0};
     }
     return interval{0, 1, 0};
-}
-
-void interval_algebra::testEq()
-{
-    /* check("test algebra Eq", Eq(interval(5), interval(5)), interval(1));
-    check("test algebra Eq", Eq(interval(2, 5), interval(0, 1)), interval(0));
-    check("test algebra Eq", Eq(interval(-1, 1), interval(0, 10)), interval(0, 1));*/
-
-    analyzeBinaryMethod(10, 200, "Eq", interval(-1, 1, 0), interval(-1, 1, 0), myEq,
-                        &interval_algebra::Eq);
-    analyzeBinaryMethod(10, 200, "Eq", interval(-10, 10, 0), interval(-10, 10, 0), myEq,
-                        &interval_algebra::Eq);
-    analyzeBinaryMethod(10, 20000, "Eq", interval(-1, 1, -2), interval(-1, 1, -2), myEq,
-                        &interval_algebra::Eq);
 }
 }  // namespace itv

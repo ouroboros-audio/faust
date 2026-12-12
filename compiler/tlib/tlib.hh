@@ -28,8 +28,6 @@ Tlib is a simple tree library inspired by the ATerm library. It is made of
 five elements : symbols, nodes, smartpointers, trees and lists :
 
      +------------------------+
-     |       shlysis          |
-     +------------------------+
      |         rec            |
      |------------------------|
      |         list           |
@@ -138,20 +136,12 @@ five elements : symbols, nodes, smartpointers, trees and lists :
     shmax(t)            = maximize the sharing of recursive subtrees
 
 
-    6) Sharing Analysis :
-    ---------------------
-
-    shprkey(t) -> k       = unique sharing property key of t
-    shcount(k,t') -> n    = returns the number of occurences of t' in t (where k = shprkey(t))
-    shlysis(t)    -> k    = annotated the subtrees of t with prop (key sharing-count)
-                          (0 if t' is not a subtree of t)
-
 
  History :
  ---------
     2002-02-08 : First version
     2002-02-20 : New description of the API
-    2002-04-07 : Added Sharing Analysis 'shlysis.h'
+    2026-07-04 : Standalone library detached from the Faust compiler
 
 ******************************************************************************
 *****************************************************************************/
@@ -161,9 +151,51 @@ five elements : symbols, nodes, smartpointers, trees and lists :
 
 #include "list.hh"
 #include "node.hh"
-#include "num.hh"
-#include "shlysis.hh"
+#include "property.hh"
+#include "recursive-print.hh"
+#include "rewrite.hh"
 #include "symbol.hh"
+#include "tlib-error.hh"
 #include "tree.hh"
+
+//-----------------------------------------------------------------------------
+// Library lifecycle
+//-----------------------------------------------------------------------------
+
+namespace tlib {
+
+/// FIRST initialization only : fresh hash tables, fresh internal symbols.
+/// Call once before first use. Calling it again without an intervening
+/// cleanup() asserts : it would restart the serial counter and re-intern the
+/// lazy internals over a live population, silently breaking pointer
+/// equality, treeorder and the uniqueness of nil. cleanup() is the one real
+/// reset -- after it, a new init() is legal but not required.
+/// No tree and no symbol may be made before the first init() : a tree(...),
+/// symbol(...) or signature(...) at namespace scope, run by a static
+/// initializer, makes it fail with an explicit error (its serial and its name
+/// would otherwise be issued again). A property declared at namespace scope is
+/// allowed : it makes its key on first use.
+TLIB_API void init();
+
+/// End a session : delete every Garbageable object created so far (all trees,
+/// symbols, property tables...). Every Tree/Sym pointer obtained before this
+/// call becomes invalid. The library is immediately ready for a new session.
+TLIB_API void cleanup();
+
+/// Load factor triggering CTree/Symbol hash table growth (default 0.7).
+/// A pure performance knob : it never changes the trees created.
+TLIB_API void setHashLoadFactor(double f);
+
+/// MIGRATION AFFORDANCE. Recursive definitions are immutable (see rec() in
+/// recursive-tree.cpp) : redefining a variable with a different body, or
+/// erasing it with rec(id, nil), is fatal. A consumer whose transformation
+/// passes still REBUILD groups in place (define, erase, redefine under the
+/// same variable -- the historical idiom) can restore the old overwrite
+/// semantics with this switch while it migrates. The immutable contract is
+/// the destination : new code must not rely on this, and the switch is
+/// meant to disappear with its last caller.
+TLIB_API void setMutableRecDefinitions(bool legacy);
+
+}  // namespace tlib
 
 #endif

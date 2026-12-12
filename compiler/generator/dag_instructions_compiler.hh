@@ -22,9 +22,15 @@
 #ifndef _DAG_INSTRUCTION_COMPILER_H
 #define _DAG_INSTRUCTION_COMPILER_H
 
+#include <unordered_set>
+
 #include "instructions_compiler.hh"
 
 class DAGInstructionsCompiler : public InstructionsCompiler {
+    // the expressions whose recursions are all compiled : generateCodeRecursions does not
+    // walk them again
+    std::unordered_set<Tree> fRecursionsDone;
+
    public:
     DAGInstructionsCompiler(CodeContainer* container);
 
@@ -38,6 +44,7 @@ class DAGInstructionsCompiler : public InstructionsCompiler {
     virtual void       generateCodeRecursions(Tree sig);
     virtual ValueInst* generateCodeNonRec(Tree sig);
     virtual ValueInst* generateLoopCode(Tree sig);
+    virtual ValueInst* compoundOperand(Tree x) override;
 
     virtual ValueInst* generateWaveform(Tree sig) override;
 
@@ -51,6 +58,9 @@ class DAGInstructionsCompiler : public InstructionsCompiler {
     virtual ValueInst* generateInput(Tree sig, int idx) override;
 
     virtual ValueInst* generateDelayAccess(Tree sig, Tree arg, Tree size) override;
+    virtual ValueInst* generateTapAccess(Tree exp, int delay) override;
+    virtual ValueInst* lineRead(const std::string& vname, int mxd, int delay) override;
+    virtual ValueInst* writeIIRLine(Tree sig, ValueInst* exp, BasicTyped* ctype, const std::string& vname, int mxd) override;
     virtual ValueInst* generateDelayVec(Tree sig, ValueInst* exp, BasicTyped* ctype,
                                         const std::string& vname, int mxd) override;
     virtual ValueInst* generateDelayLine(ValueInst* exp, BasicTyped* ctype,

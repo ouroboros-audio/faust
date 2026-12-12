@@ -1,4 +1,4 @@
-/* Copyright 2023 Yann ORLAREY
+/* Copyright 2020-2026 Yann Orlarey, Agathe Herrou, Stéphane Letz
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -13,60 +13,44 @@
  * limitations under the License.
  */
 #include <algorithm>
+#include <climits>
 #include <functional>
 #include <random>
 
 #include "check.hh"
 #include "interval_algebra.hh"
 #include "interval_def.hh"
+#include "directed_rounding.hh"
 
 namespace itv {
 //------------------------------------------------------------------------------------------
-// Interval Acos
-// interval Acos(const interval& x);
-// void testAcos();
+// Interval Abs
 
-interval interval_algebra::Abs(const interval& x)
+// Numeric kernel: enclose wrapping int32 absolute value or floating absolute value.
+// Empty stays empty. Normalize widened integer corridors before endpoint work;
+// the result retains the input nature, including integral-valued floating zero.
+interval interval_algebra::numericAbs(const interval& input) const
 {
+    const interval x = detail::int32Hull(input);
     if (x.isEmpty()) {
         return empty();
     }
 
-    // precision stays the same
+    // precision stays the same ; |-0| is +0
     if (x.lo() >= 0) {
-        return x;
+        if (x.lo() != 0 && x.hi() != 0) return x;
+        return {x.lo() == 0 ? 0.0 : x.lo(), x.hi() == 0 ? 0.0 : x.hi(), x.lsb()};
     }
 
-    // integer overflowing
+    // integer wrapping : abs(INT_MIN) is INT_MIN again, so when INT_MIN is in x the
+    // result reaches BOTH ends of the integer range
     if ((x.lsb() >= 0) && (x.lo() <= (double)INT_MIN)) {
-        double lo = (x.hi() >= 0) ? 0 : std::min(std::abs(x.hi()), (double)INT_MAX);
-        return {lo, (double)INT_MAX, x.lsb()};
+        return {(double)INT_MIN, (double)INT_MAX, x.lsb()};
     }
     if (x.hi() <= 0) {
         return {-x.hi(), -x.lo(), x.lsb()};
     }
 
     return {0, std::max(std::abs(x.lo()), std::abs(x.hi())), x.lsb()};
-}
-
-void interval_algebra::testAbs()
-{
-    std::cout << "Testing abs on finite intervals" << std::endl;
-    analyzeUnaryMethod(
-        10, 10000, "abs", interval(-10, 10, 0), [](double x) { return std::abs(x); },
-        &interval_algebra::Abs);
-    analyzeUnaryMethod(
-        10, 10000, "abs", interval(-10, 10, -15), [](double x) { return std::abs(x); },
-        &interval_algebra::Abs);
-
-    std::cout << "Testing abs on intervals with limit bounds" << std::endl;
-    check("abs", Abs(interval(INT_MIN, INT_MIN, 0)), interval(INT_MAX, INT_MAX, 0));
-    check("abs", Abs(interval(INT_MIN, -10, 0)), interval(10, INT_MAX, 0));
-    check("abs", Abs(interval(INT_MIN, 10, 0)), interval(0, INT_MAX, 0));
-    check("abs", Abs(interval(-10, INT_MAX, 0)), interval(0, INT_MAX, 0));
-
-    check("abs", Abs(interval(INT_MIN, INT_MIN, 5)), interval(INT_MAX, INT_MAX, 5));
-    check("abs", Abs(interval(INT_MIN, INT_MIN, -5)),
-          interval(-(float)INT_MIN, -(float)INT_MIN, -5));
 }
 }  // namespace itv

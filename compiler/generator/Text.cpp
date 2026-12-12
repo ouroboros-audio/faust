@@ -35,6 +35,7 @@
 #include "compatibility.hh"
 #include "floats.hh"
 #include "global.hh"
+#include "sigtype.hh"
 
 using namespace std;
 
@@ -184,14 +185,20 @@ static string ensureFloat(const string& c)
  */
 static string encodeJuliaFloat(const string& c, bool& need_suffix)
 {
-    bool   isInt = true;
+    // In Julia the exponent letter carries the type: 1.5f-10 is a Float32 literal,
+    // 1.5e-10 a Float64 one. So the 'e' printed by %g may only become an 'f' in
+    // single precision; in double precision it has to stay an 'e', otherwise the
+    // constant is silently rounded to Float32 (see the Julia backend tests).
+    char   exponent = (gGlobal->gFloatSize == 1) ? 'f' : 'e';
+    bool   isInt    = true;
     string res;
     for (size_t i = 0; i < c.size(); i++) {
         if ((c[i] == '.') || (c[i] == 'e')) {
             isInt = false;
         }
         if (c[i] == 'e') {
-            res += 'f';
+            res += exponent;
+            // An exponent already pins the literal type, no suffix needed.
             need_suffix = false;
         } else {
             res += c[i];
@@ -429,7 +436,7 @@ string rmWhiteSpaces(const string& s)
 
 string checkReal(double val)
 {
-    return (strcmp(ifloat(), "float") == 0) ? checkFloat(float(val)) : checkDouble(val);
+    return (gGlobal->gFloatSize == 1) ? checkFloat(float(val)) : checkDouble(val);
 }
 
 string indent(const string& str, int tabs)
@@ -480,7 +487,8 @@ int pow2limit(int x, int def)
 {
     if (x > INT_MAX / 2) {
         throw faustexception("ERROR : too big delay value '" + std::to_string(x) +
-                             "' which cannot be implemented with a power-of-two delay line\n");
+                             "' which cannot be implemented with a power-of-two delay line\n" +
+                             kIntervalRefusalHint);
     }
 
     int n = def;

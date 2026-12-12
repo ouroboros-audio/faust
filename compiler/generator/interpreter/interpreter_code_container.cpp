@@ -58,7 +58,10 @@ before calling DSP 'init'.
     - the FBCInstruction::kLoadSoundFieldInt and FBCInstruction::kLoadSoundFieldReal FBC
 instructions directly access the prepared fSoundTable in Interp mode. In Interp/[LLVM|MIR] they are
 compiled as access in a module global soundfile table built at construction time (see
-FBCLLVMCompiler/FBCMIRCompiler constructors).
+FBCLLVMCompiler/FBCMIRCompiler constructors). The accessed field index (Soundfile::kBuffers,
+kLength, kSR, kOffset, kChannels) is kept in offset1, the other indexes are on the stack. The
+soundfile channel is read as 'chan % fChannels', so that a soundfile can be read with more
+channels than it actually has.
 
 TODO: in -mem mode, classInit and classDestroy will have to be called once at factory init and
 destroy time (after global memory allocation is implemented)
@@ -359,7 +362,7 @@ FIRMetaBlockInstruction* InterpreterCodeContainer<REAL>::produceMetadata(string&
             }
             block->push(new FIRMetaInstruction(str1.str(), unquote(str2.str())));
         } else {
-            for (set<Tree>::iterator j = it.second.begin(); j != it.second.end(); j++) {
+            for (set<Tree, treeorder>::iterator j = it.second.begin(); j != it.second.end(); j++) {
                 if (j == it.second.begin()) {
                     stringstream str1, str2;
                     str1 << *(it.first);

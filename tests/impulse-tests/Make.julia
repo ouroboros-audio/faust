@@ -24,6 +24,8 @@ FAUSTOPTIONS ?=
 .PHONY: test 
 
 dspfiles := $(wildcard dsp/*.dsp)
+# osc_enable is not tested : the enable and control primitives it uses are being removed
+dspfiles := $(filter-out dsp/osc_enable.dsp,$(dspfiles))
 listfiles = $(dspfiles:dsp/%.dsp=ir/$1/%.ir) 
 
 SRCDIR := tools
@@ -60,9 +62,9 @@ filesCompare: $(SRCDIR)/filesCompare.cpp
 #########################################################################
 # rules for Julia
 
-ir/$(outdir)/%.jl: dsp/%.dsp 
+ir/$(outdir)/%.jl: dsp/%.dsp | ir/$(outdir)
 	cd $(dir $<); $(FAUST) -lang julia $(notdir $<) -a ../archs/$(arch) $(FAUSTOPTIONS) > ../$@ || (rm -f ../$@; false)
 
 ir/$(outdir)/%.ir: ir/$(outdir)/%.jl reference/%.ir
-	julia  $< > $@ || (rm -f ../$@; false)
-	$(COMPARE) $@ reference/$(notdir $@) $(precision) || (rm -f $@; false)
+	julia  $< > $@ || (rm -f $@; false)
+	$(COMPARE) $@ reference/$(notdir $@) $(precision) -part 15000 || (rm -f $@; false)

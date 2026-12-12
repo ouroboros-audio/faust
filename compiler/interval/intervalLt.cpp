@@ -1,4 +1,4 @@
-/* Copyright 2023 Yann ORLAREY
+/* Copyright 2020-2026 Yann Orlarey, Agathe Herrou, Stéphane Letz
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -19,34 +19,20 @@
 #include "check.hh"
 #include "interval_algebra.hh"
 #include "interval_def.hh"
+#include "directed_rounding.hh"
 
 namespace itv {
 //------------------------------------------------------------------------------------------
 // Interval Lt
 // interval Lt(const interval& x, const interval& y);
-// void testLt();
 
-static double myLt(double x, double y)
+// Numeric kernel: enclose comparison after target operand conversions.
+// Normalize widened integers before deciding a predicate.
+// Empty stays empty; a nonempty result is integer zero, one or both.
+interval interval_algebra::numericLt(const interval& xInput, const interval& yInput) const
 {
-    return (x < y);
-}
-
-interval interval_algebra::Lt(const interval& x, const interval& y)
-{
+    // Compare target values after integer widening and any implicit float cast.
+    const auto [x, y] = detail::comparisonOperands(xInput, yInput);
     return Gt(y, x);
-}
-
-void interval_algebra::testLt()
-{
-    /* check("test algebra Lt", Lt(interval(5), interval(6, 10)), interval(1));
-    check("test algebra Lt", Lt(interval(2, 5), interval(0, 2)), interval(0));
-    check("test algebra Lt", Lt(interval(-1, 1), interval(0, 10)), interval(0, 1)); */
-
-    analyzeBinaryMethod(10, 200, "Lt", interval(-1, 1, 0), interval(-1, 1, 0), myLt,
-                        &interval_algebra::Lt);
-    analyzeBinaryMethod(10, 200, "Lt", interval(-10, 10, 0), interval(-10, 10, 0), myLt,
-                        &interval_algebra::Lt);
-    analyzeBinaryMethod(10, 2000, "Lt", interval(-10, 10), interval(-10, 10), myLt,
-                        &interval_algebra::Lt);
 }
 }  // namespace itv

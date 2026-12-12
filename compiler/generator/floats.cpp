@@ -44,7 +44,11 @@ static const char* floatptrname[5];     // float ptr types
 static const char* floatptrptrname[5];  // float ptr ptr types
 static const char* castname[5];         // float castings
 static double      floatmin[5];         // minimum float values before denormals
-static int64_t     floatmax[5];         // maximum float values
+
+// Despite its historical name, floatmax contains the IEEE-754 exponent masks used by
+// -ftz 2, not maximum finite values. The integer IR printers render these masks in decimal:
+// binary32 0x7F800000 -> 2139095040, binary64 0x7FF0000000000000 -> 9218868437227405312.
+static int64_t floatmax[5];
 
 void initFaustFloat()
 {
@@ -144,8 +148,8 @@ void initFaustFloat()
         floatmax[3] = 0x7FF0000000000000;
         floatmax[4] = 0x7F800000;
 
-        // Specific for JAX backend
-    } else if (gGlobal->gOutputLang == "jax") {
+        // Specific for NNX/Linen backends
+    } else if (gGlobal->isPythonBackend()) {
         numsuffix[0] = "";
         numsuffix[1] = "";
         numsuffix[2] = "";
@@ -190,8 +194,10 @@ void initFaustFloat()
 
         // Specific for D backend
     } else if (gGlobal->gOutputLang == "dlang") {
+        // An unsuffixed literal is a double in D, and float * double is a double: in single
+        // precision, the literals are float, so that the program computes in float
         numsuffix[0] = "";
-        numsuffix[1] = "";
+        numsuffix[1] = "f";
         numsuffix[2] = "";
         numsuffix[3] = "";
         numsuffix[4] = "";

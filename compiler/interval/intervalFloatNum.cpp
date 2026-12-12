@@ -1,4 +1,4 @@
-/* Copyright 2023 Yann ORLAREY
+/* Copyright 2020-2026 Yann Orlarey, Agathe Herrou, Stéphane Letz
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -19,8 +19,15 @@ namespace itv {
 //------------------------------------------------------------------------------------------
 // Interval IntNum
 
-interval interval_algebra::FloatNum(double x)
+// Numeric kernel: inject a known literal as a point, rounded once to binary32 in float
+// mode. Float/double (and quad, the double model) retain floating nature even for
+// integral-looking literals ; fixed keeps legacy injection. Explicit literals need no
+// analyzer-error widening.
+// NaN literals retain an invalid-only numeric representation.
+interval interval_algebra::numericFloatNum(double x) const
 {
-    return singleton(x);
+    const interval value = singleton(programBound(x));
+    if (programPrecision() != 1 && modelPrecision() != 2) return value;
+    return {value.lo(), value.hi(), std::min(value.lsb(), -1)};
 }
 }  // namespace itv

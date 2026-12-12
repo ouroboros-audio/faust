@@ -30,6 +30,23 @@
  */
 Tree simplify(Tree sig);
 
+/// Local, driverless simplification of ONE freshly built node whose subtrees are
+/// already simplified : applies the rewrite rules (and the polynomial normal form
+/// they invoke) to that node only. This is what a transformation RULE may call on
+/// an expression it just built -- never simplify(), whose full traversal would be
+/// a transformation inside a transformation (see the doctrine note in
+/// normalize.cpp, normalizeDelayTerm).
+Tree simplifyExpression(Tree sig);
+
+/// The multiplicative algebra, before the natures : products, quotients and powers of an
+/// integer exponent rewritten as monomials in exact algebra, sums left opaque.
+Tree multiplicativeForm(Tree sig);
+
+/// The rules of the compound operations (frac, cfrac, tpt, mix), taken from their
+/// definitions : folding on literals, neutral and absorbing elements. sig itself when
+/// none applies.
+Tree simplifyCompound(Tree sig);
+
 /**
  * Converts regular tables into doc tables in order to
  * facilitate the mathematical documentation generation

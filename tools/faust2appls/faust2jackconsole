@@ -36,7 +36,7 @@ echoHelp()
     require Jack
     echo "Compiles Faust programs to CLI and JACK"
     option
-    options -httpd -osc -midi -soundfile
+    options -httpd -osc -remote -midi -soundfile
     option "-nvoices <num>"
     option "-effect <effect.dsp>"
     option "-effect auto"
@@ -66,6 +66,8 @@ do
         echoHelp
     elif [ $p = "-osc" ]; then
         OSCDEFS="-DOSCCTRL -lOSCFaust"
+    elif [ $p = "-remote" ]; then
+        REMOTEDEFS="-DREMOTECTRL"
     elif [ $p = "-httpd" ]; then
         HTTPDEFS="-DHTTPCTRL -lHTTPDFaust"
         HTTPLIBS=`pkg-config --cflags --libs libmicrohttpd`
@@ -112,11 +114,10 @@ for f in $FILES; do
     if [ $POLY = "POLY2" ]; then
         if [ $EFFECT = "auto" ]; then
             cat > effect.dsp << EndOfCode
-            adapt(1,1) = _;
-            adapt(2,2) = _,_;
-            adapt(1,2) = _ <: _,_;
-            adapt(2,1) = _,_ :> _;
-            adaptor(F,G) = adapt(outputs(F),inputs(G));
+            bus(n) = par(i,n,_);
+            adapt(1,n,m) = bus(n) <: bus(m);
+            adapt(0,n,m) = bus(n) :> bus(m);
+            adaptor(F,G) = adapt(outputs(F) <= inputs(G), outputs(F), inputs(G));
             process = adaptor(library("$f").process, library("$f").effect) : library("$f").effect;
 EndOfCode
             faust -i -json -a $ARCHFILE $OPTIONS "$f" -o "$f.cpp" || exit
@@ -132,7 +133,7 @@ EndOfCode
 
     # compile c++ to binary
     (
-        $CXX $CXXFLAGS $FAUSTTOOLSFLAGS "$f.cpp" -I/usr/local/include -L/usr/local/lib `pkg-config --cflags --libs jack` $PROCARCH $SOUNDFILELIBS $OSCDEFS $HTTPDEFS $HTTPLIBS $MIDIDEFS $POLYDEFS $SOUNDFILEDEFS $ARCHLIB -ldl -pthread -o "${f%.dsp}"
+        $CXX $CXXFLAGS $FAUSTTOOLSFLAGS "$f.cpp" -I/usr/local/include -L/usr/local/lib `pkg-config --cflags --libs jack` $PROCARCH $SOUNDFILELIBS $OSCDEFS $REMOTEDEFS $HTTPDEFS $HTTPLIBS $MIDIDEFS $POLYDEFS $SOUNDFILEDEFS $ARCHLIB -ldl -pthread -o "${f%.dsp}"
         if [[ $(uname) == Darwin ]]; then
             codesign --sign - --deep --force "${f%.dsp}"
         fi

@@ -19,13 +19,20 @@
  ************************************************************************
  ************************************************************************/
 
+// P<T> is a NULL-CHECKING pointer wrapper, nothing more : dereferencing a null P
+// goes through tlib-error instead of crashing. It does NOT own, count references,
+// or free anything (the destructor is empty) -- memory follows the session model
+// of garbageable.hh. tlib itself never uses it ; it is kept for legacy consumers
+// (e.g. the audio types : Type = P<AudioType> in sigtype.hh).
+
 #ifndef _SMARTPOINTER_H
 #define _SMARTPOINTER_H
 
 #include <cstdio>
 #include <cstdlib>
+#include <iostream>
 
-#include "exception.hh"
+#include "tlib-error.hh"
 
 template <class T>
 class P {
@@ -49,7 +56,7 @@ class P {
     {
         if (p == nullptr) {
             std::cerr << "ASSERT : null dereference in P<?>::operator*() const \n";
-            faustassert(false);
+            TLIB_ASSERT(false);
         }
         return *p;
     }
@@ -57,7 +64,7 @@ class P {
     {
         if (p == nullptr) {
             std::cerr << "ASSERT : null dereference in P<?>::operator->() const \n";
-            faustassert(false);
+            TLIB_ASSERT(false);
         }
         return p;
     }

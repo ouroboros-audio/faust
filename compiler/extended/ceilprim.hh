@@ -22,30 +22,21 @@
 #include <math.h>
 
 #include "Text.hh"
+#include "approxRound.hh"
 #include "floats.hh"
-#include "xtended.hh"
+#include "xtendedCodegen.hh"
+#include "global.hh"
 
-class CeilPrim : public xtended {
+class CeilPrim : public xtendedCodegen {
    public:
-    CeilPrim() : xtended("ceil") {}
+    CeilPrim() : xtendedCodegen("ceil") {}
+    /// a primitive that computes ceil too : its approximated form (CeilApproxPrim)
+    explicit CeilPrim(const char* name) : xtendedCodegen(name) {}
 
     virtual unsigned int arity() override { return 1; }
 
     virtual bool needCache() override { return true; }
 
-    virtual ::Type inferSigType(ConstTypes args) override
-    {
-        faustassert(args.size() == arity());
-        Type     t = args[0];
-        interval i = t->getInterval();
-        return castInterval(floatCast(t), gAlgebra.Ceil(i));
-    }
-
-    virtual int inferSigOrder(const std::vector<int>& args) override
-    {
-        faustassert(args.size() == arity());
-        return args[0];
-    }
 
     virtual Tree computeSigOutput(const std::vector<Tree>& args) override
     {
@@ -54,15 +45,7 @@ class CeilPrim : public xtended {
         if (isNum(args[0], n)) {
             return tree(ceil(double(n)));
         } else {
-            if (gGlobal->gMathApprox) {
-                // res = T(int(n)); return (r == n) ? n : (n >= 0 ? r + 1 : r);
-                Tree r = sigFloatCast(sigIntCast(args[0]));
-                return sigSelect2(sigEQ(args[0], r),
-                                  sigSelect2(sigGE(args[0], sigInt(0)), r, sigAdd(r, sigInt(1))),
-                                  args[0]);
-            } else {
-                return tree(symbol(), args[0]);
-            }
+            return tree(symbol(), args[0]);
         }
     }
 
@@ -72,6 +55,8 @@ class CeilPrim : public xtended {
         faustassert(args.size() == arity());
         faustassert(types.size() == arity());
 
+        // the exact function : the approximation under -mapp is CeilApproxPrim, chosen by the
+        // computation form (computeForm.hh)
         return generateFun(container, subst("ceil$0", isuffix()), args, result, types);
     }
 
@@ -93,11 +78,34 @@ class CeilPrim : public xtended {
         return subst("\\left\\lceil $0 \\right\\rceil", args[0]);
     }
 
-    Tree diff(const std::vector<Tree>& args) override
-    {
-        // (ceil(x))' = 0, sin(pi * x) != 0
-        return getCertifiedSigType(args[0])->nature() == kInt ? sigInt(0) : sigReal(0.0);
-    }
-
     double compute(const std::vector<Node>& args) override { return ceil(args[0].getDouble()); }
 };
+
+/**
+ * ceil under -mapp, where the certified interval of the operand lies inside the int32 range
+ * (approxRoundApplies) : computed from the integer conversion, the same value bit for bit
+ * there (approxRound.hh). The computation form chooses it in place of ceil
+ * (computeForm.hh) ; the normal form never holds it.
+ */
+class CeilApproxPrim : public CeilPrim {
+   public:
+    CeilApproxPrim() : CeilPrim("ceil_approx") {}
+
+    virtual ValueInst* generateCode(CodeContainer* container, Values& args, ::Type result,
+                                    ConstTypes types) override
+    {
+        faustassert(args.size() == arity());
+        faustassert(types.size() == arity());
+        return genApproxRound(container, args.front(), true);
+    }
+
+    virtual std::string generateCode(Klass* klass, const std::vector<std::string>& args,
+                                     ConstTypes types) override
+    {
+        faustassert(args.size() == arity());
+        faustassert(types.size() == arity());
+        klass->rememberNeedApproxRoundDef();
+        return subst("faust_ceil_approx($0)", args[0]);
+    }
+};
+

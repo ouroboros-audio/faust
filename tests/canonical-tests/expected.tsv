@@ -1,0 +1,85 @@
+# family	writing	status (same, intervals, differs)	reason
+affine-weight	b-difference.dsp	same	
+affine-weight	c-distributed.dsp	same	
+biquad	b-fir-then-iir.dsp	same	
+biquad	c-lib-tf2.dsp	intervals	fi.tf2 gives FIR(IIR(x)) (poles first), the difference equation IIR(FIR(x)) (zeros first) : the order of a cascade is not normalized
+biquad	d-lib-iir.dsp	intervals	fi.iir : as fi.tf2, FIR(IIR(x)) instead of IIR(FIR(x))
+boolean-weight	b-convex.dsp	same	
+boolean-weight	c-interpolation.dsp	same	
+break-point	b-ifs-from-left.dsp	same	
+break-point	c-ifs-balanced.dsp	same	
+constant-weight	b-factored.dsp	same	
+constant-weight	c-divided.dsp	same	
+constant-weight	d-complement.dsp	same	
+constant-weight	e-two-paths.dsp	same	
+decibels	b-exp.dsp	intervals	exp and pow are different functions, equal on the reals only : the intervals agree
+decibels	c-lib.dsp	same	
+delayed-sum	b-shuffled.dsp	same	
+delayed-sum	c-right.dsp	same	
+delayed-sum	d-grouped.dsp	same	
+delayed-sum	e-lib-fir.dsp	same	
+difference	b-times-minus-one.dsp	same	
+difference	c-negated.dsp	same	
+difference	d-plus-negation.dsp	same	
+factored-sum	b-factored.dsp	same	
+factored-sum	c-commuted.dsp	same	
+factored-sum	d-factor-last.dsp	same	
+fir-gain	b-before.dsp	same	
+fir-gain	c-after.dsp	same	
+fir-gain-sr	b-before.dsp	same	
+fir-opposite	b-opposite-taps.dsp	intervals	the sign of a FIR is not normalized : FIR(x; -c) and -FIR(x; c) stay two writings, shared in the compute form (oppositeFirs.hh)
+fir-opposite	c-difference.dsp	same	
+fir-sign	b-negative-taps.dsp	intervals	the sign of a FIR is not normalized : FIR(x; -c) and -FIR(x; c) stay two writings, shared in the compute form (oppositeFirs.hh)
+fir-sign	c-negated-input.dsp	intervals	the sign of a FIR is not normalized : FIR(x; -c) and -FIR(x; c) stay two writings, shared in the compute form (oppositeFirs.hh)
+fir-sign	d-zero-minus.dsp	same	
+fractional-delay	b-interpolation.dsp	same	
+fractional-delay	c-lib-interpolate.dsp	same	
+integer-toggle	b-xor.dsp	intervals	the toggle is not normalized : IIR(1; -1), the exclusive or and the count modulo 2 stay three writings, with the same interval
+integer-toggle	c-modulo.dsp	intervals	the toggle is not normalized : IIR(1; -1), the exclusive or and the count modulo 2 stay three writings, with the same interval
+interpolation	b-from-a.dsp	same	
+interpolation	c-from-b.dsp	same	
+interpolation	d-commuted.dsp	same	
+interpolation	e-lib-interpolate.dsp	same	
+phase	b-floor.dsp	same	
+phase	c-fmod.dsp	intervals	fmod(z, 1) of a nonnegative z is frac(z), not identified ; the bounds agree, [0, 1[
+phase	d-lambda.dsp	same	
+pink-noise	b-scale-after.dsp	same	
+pink-noise	c-in-coefficients.dsp	same	
+pink-noise	d-split.dsp	same	
+product	b-right.dsp	same	
+product	c-signal-first.dsp	same	
+product	d-shuffled.dsp	same	
+quotient	b-reciprocal.dsp	same	
+quotient	c-reciprocal-first.dsp	same	
+scaled-smoother	b-scaled-output.dsp	same	
+scaled-smoother	c-interpolation.dsp	same	
+scaled-smoother	d-lib-smoo.dsp	same	
+scaled-sum	b-factored.dsp	same	
+scaled-sum	c-divided.dsp	same	
+scaled-sum	d-mem.dsp	same	
+slow-target-smoother	b-from-target.dsp	same	
+slow-target-smoother	c-from-state.dsp	same	
+slow-target-smoother	d-state-last.dsp	same	
+slow-target-smoother	e-lib-smooth.dsp	same	
+smoother	b-interpolation.dsp	same	
+smoother	c-convex.dsp	same	
+smoother	d-from-target.dsp	same	
+smoother	e-lib-smooth.dsp	same	
+smoother-gain	b-before.dsp	same	
+smoother-gain-sr	b-before.dsp	same	
+symmetric-mix	b-grouped.dsp	same	
+symmetric-mix	c-weight-w.dsp	same	
+symmetric-mix	d-weight-a.dsp	same	
+tpt-one-pole	b-output-plus-step.dsp	same	
+tpt-one-pole	c-twice-output.dsp	same	
+tpt-one-pole	d-convex-output.dsp	same	
+tpt-one-pole	e-from-input.dsp	same	
+unit-target-smoother	b-state-last.dsp	same	
+unit-target-smoother	c-from-state.dsp	same	
+unit-target-smoother	d-lib-smooth.dsp	same	
+unit-target-weight	b-weight-first.dsp	same	
+unit-target-weight	c-gain-first.dsp	same	
+unit-target-weight	d-gap.dsp	same	
+zero-term	b-added-zero-recursion.dsp	same	
+zero-term	c-subtracted-zero-recursion.dsp	same	
+zero-term	d-ground.dsp	same	

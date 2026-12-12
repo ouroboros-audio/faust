@@ -15,6 +15,8 @@ You can use 'sudo make install' to install them.
 
 * `faust2caqt  <file.dsp>` : create a CoreAudio/QT application for each input file
 
+* `faust2clap <file.dsp>` : create a CLAP plugin for each input file (see `architecture/clap/README.md`)
+
 * `faust2csound <file.dsp>` : create a CSOUND plugin for each input file
 
 * `faust2dssi <file.dsp>` : create a DSSI plugin for each input file
@@ -32,8 +34,6 @@ You can use 'sudo make install' to install them.
 * `faust2lv2 <file.dsp>` : create an LV2 plugin for each input file
 
 * `faust2max6 <file.dsp>` : create a Max/MSP 6 plugin (64 bits samples) for each input file and a wrapping patch
-
-* `faust2msp <file.dsp>` : create a Max/MSP 4 or 5 plugin (32 bits samples) for each input file and a wrapping patch
 
 * `faust2paqt <file.dsp>` : create a PortAudio/QT application for each input file
 

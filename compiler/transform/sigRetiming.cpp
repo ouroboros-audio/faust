@@ -129,7 +129,7 @@ Tree SignalRetimer::transformation(Tree sig)
     double  r;
     Tree    c, sel, w, x, y, z, var, le, label, ff, largs, type, name, file, sf;
 
-    if (getUserData(sig)) {
+    if (sigXtendedData(sig)) {
         std::vector<Tree> nb1, nb2;
         int               tmax = 0;
         for (Tree b : sig->branches()) {
@@ -173,24 +173,126 @@ Tree SignalRetimer::transformation(Tree sig)
         Tree v   = self(x);
         Tree w   = self(y);
         int  tm  = std::max(fTiming[v], fTiming[w]);
-        Tree res = sigRegister(
-            1, sigDelay(addRegisters(v, tm - fTiming[v]), addRegisters(w, tm - fTiming[w])));
+        Tree rv  = addRegisters(v, tm - fTiming[v]);
+        Tree rw  = addRegisters(w, tm - fTiming[w]);
+        Tree res = sigRegister(1, sigDelay(rv, rw));
         fTiming[res] = tm + 1;
         return res;
     } else if (isSigPrefix(sig, x, y)) {
         Tree x2  = self(x);
         Tree y2  = self(y);
         int  tm  = std::max(fTiming[x2], fTiming[y2]);
-        Tree res = sigRegister(
-            1, sigPrefix(addRegisters(x2, tm - fTiming[x2]), addRegisters(y2, tm - fTiming[y2])));
+        Tree rx  = addRegisters(x2, tm - fTiming[x2]);
+        Tree ry  = addRegisters(y2, tm - fTiming[y2]);
+        Tree res = sigRegister(1, sigPrefix(rx, ry));
         fTiming[res] = tm + 1;
         return res;
     } else if (isSigBinOp(sig, &i, x, y)) {
         Tree x2  = self(x);
         Tree y2  = self(y);
         int  tm  = std::max(fTiming[x2], fTiming[y2]);
-        Tree res = sigRegister(
-            1, sigBinOp(i, addRegisters(x2, tm - fTiming[x2]), addRegisters(y2, tm - fTiming[y2])));
+        Tree rx  = addRegisters(x2, tm - fTiming[x2]);
+        Tree ry  = addRegisters(y2, tm - fTiming[y2]);
+        Tree res = sigRegister(1, sigBinOp(i, rx, ry));
+        fTiming[res] = tm + 1;
+        return res;
+    }
+
+    // the compound operations : one operation stage, like a binary operation
+    else if (isSigFrac(sig, x) || isSigCfrac(sig, x) || isSigTpt(sig, x) || isSigNeg(sig, x)) {
+        Tree x2  = self(x);
+        Tree op  = isSigFrac(sig, x)    ? sigFrac(x2)
+                   : isSigCfrac(sig, x) ? sigCfrac(x2)
+                   : isSigTpt(sig, x)   ? sigTpt(x2)
+                                        : sigNeg(x2);
+        Tree res = sigRegister(1, op);
+        fTiming[res] = fTiming[x2] + 1;
+        return res;
+    } else if (isSigPhase(sig, x, y)) {
+        Tree x2  = self(x);
+        Tree y2  = self(y);
+        int  tm  = std::max(fTiming[x2], fTiming[y2]);
+        Tree rx  = addRegisters(x2, tm - fTiming[x2]);
+        Tree ry  = addRegisters(y2, tm - fTiming[y2]);
+        Tree res = sigRegister(1, sigPhase(rx, ry));
+        fTiming[res] = tm + 1;
+        return res;
+    } else if (isSigMix(sig, x, y, z)) {
+        Tree x2  = self(x);
+        Tree y2  = self(y);
+        Tree z2  = self(z);
+        int  tm  = std::max({fTiming[x2], fTiming[y2], fTiming[z2]});
+        Tree rx  = addRegisters(x2, tm - fTiming[x2]);
+        Tree ry  = addRegisters(y2, tm - fTiming[y2]);
+        Tree rz  = addRegisters(z2, tm - fTiming[z2]);
+        Tree res = sigRegister(1, sigMix(rx, ry, rz));
+        fTiming[res] = tm + 1;
+        return res;
+    } else if (isSigBpf(sig)) {
+        // x, the thresholds and the regions aligned on the latest one
+        tvec t2;
+        int  tm = 0;
+        for (Tree t : sig->branches()) {
+            Tree u = self(t);
+            t2.push_back(u);
+            tm = std::max(tm, fTiming[u]);
+        }
+        tvec rt;
+        for (Tree u : t2) {
+            Tree r = addRegisters(u, tm - fTiming[u]);
+            rt.push_back(r);
+        }
+        tvec t, r;
+        isSigBpf(sig, x, t, r);
+        const size_t n   = t.size();
+        Tree         b   = sigBpf(rt[0], tvec(rt.begin() + 1, rt.begin() + 1 + n), tvec(rt.begin() + 1 + n, rt.end()));
+        Tree         res = sigRegister(1, b);
+        fTiming[res]     = tm + 1;
+        return res;
+    } else if (isSigIRM(sig, x, y)) {
+        // the input and the pole aligned on the latest one, as for an IIR
+        Tree x2  = self(x);
+        Tree y2  = self(y);
+        int  tm  = std::max(fTiming[x2], fTiming[y2]);
+        Tree rx  = addRegisters(x2, tm - fTiming[x2]);
+        Tree ry  = addRegisters(y2, tm - fTiming[y2]);
+        Tree res = sigRegister(1, sigIRM(rx, ry));
+        fTiming[res] = tm + 1;
+        return res;
+    } else if (tvec terms; isSigSum(sig, terms) || isSigProd(sig, terms)) {
+        // the operands aligned on the latest one, as for a binary operation
+        const bool sum = isSigSum(sig);
+        tvec t2;
+        int  tm = 0;
+        for (Tree t : terms) {
+            Tree u = self(t);
+            t2.push_back(u);
+            tm = std::max(tm, fTiming[u]);
+        }
+        tvec rt;
+        for (Tree u : t2) {
+            Tree r = addRegisters(u, tm - fTiming[u]);
+            rt.push_back(r);
+        }
+        Tree res     = sigRegister(1, sum ? sigSum(rt) : sigProd(rt));
+        fTiming[res] = tm + 1;
+        return res;
+    } else if (tvec fir; isSigFIR(sig, fir) || isSigIIR(sig, fir)) {
+        // the source (the input) and the coefficients aligned on the latest one
+        const bool isFir = isSigFIR(sig);
+        tvec t2;
+        int  tm = 0;
+        for (Tree t : fir) {
+            Tree u = self(t);
+            t2.push_back(u);
+            tm = std::max(tm, fTiming[u]);
+        }
+        tvec rt;
+        for (Tree u : t2) {
+            Tree r = addRegisters(u, tm - fTiming[u]);
+            rt.push_back(r);
+        }
+        Tree res     = sigRegister(1, isFir ? sigFIR(rt) : sigIIR(rt));
         fTiming[res] = tm + 1;
         return res;
     }
@@ -217,8 +319,9 @@ Tree SignalRetimer::transformation(Tree sig)
             Tree w2      = self(w);
             Tree x2      = self(x);
             int  tmax    = std::max(fTiming[w2], fTiming[x2]);
-            Tree res     = sigRegister(1, sigWRTbl(addRegisters(w2, tmax - fTiming[w2]),
-                                                   addRegisters(x2, tmax - fTiming[x2])));
+            Tree rw      = addRegisters(w2, tmax - fTiming[w2]);
+            Tree rx      = addRegisters(x2, tmax - fTiming[x2]);
+            Tree res     = sigRegister(1, sigWRTbl(rw, rx));
             fTiming[res] = tmax + 1;
             return res;
         } else {
@@ -229,10 +332,11 @@ Tree SignalRetimer::transformation(Tree sig)
             Tree z2 = self(z);
             int  tmax =
                 std::max(fTiming[w2], std::max(fTiming[x2], std::max(fTiming[y2], fTiming[z2])));
-            Tree res     = sigRegister(1, sigWRTbl(addRegisters(w2, tmax - fTiming[w2]),
-                                                   addRegisters(x2, tmax - fTiming[x2]),
-                                                   addRegisters(y2, tmax - fTiming[y2]),
-                                                   addRegisters(z2, tmax - fTiming[z2])));
+            Tree rw      = addRegisters(w2, tmax - fTiming[w2]);
+            Tree rx      = addRegisters(x2, tmax - fTiming[x2]);
+            Tree ry      = addRegisters(y2, tmax - fTiming[y2]);
+            Tree rz      = addRegisters(z2, tmax - fTiming[z2]);
+            Tree res     = sigRegister(1, sigWRTbl(rw, rx, ry, rz));
             fTiming[res] = tmax + 1;
             return res;
         }
@@ -240,8 +344,9 @@ Tree SignalRetimer::transformation(Tree sig)
         Tree x2      = self(x);
         Tree y2      = self(y);
         int  tmax    = std::max(fTiming[x2], fTiming[y2]);
-        Tree res     = sigRegister(1, sigRDTbl(addRegisters(x2, tmax - fTiming[x2]),
-                                               addRegisters(y2, tmax - fTiming[y2])));
+        Tree rx      = addRegisters(x2, tmax - fTiming[x2]);
+        Tree ry      = addRegisters(y2, tmax - fTiming[y2]);
+        Tree res     = sigRegister(1, sigRDTbl(rx, ry));
         fTiming[res] = tmax + 1;
         return res;
     }
@@ -262,9 +367,10 @@ Tree SignalRetimer::transformation(Tree sig)
         Tree x2      = self(x);
         Tree y2      = self(y);
         int  tmax    = std::max(fTiming[sel2], std::max(fTiming[x2], fTiming[y2]));
-        Tree res     = sigRegister(1, sigSelect2(addRegisters(sel2, tmax - fTiming[sel2]),
-                                                 addRegisters(x2, tmax - fTiming[x2]),
-                                                 addRegisters(y2, tmax - fTiming[y2])));
+        Tree rsel    = addRegisters(sel2, tmax - fTiming[sel2]);
+        Tree rx      = addRegisters(x2, tmax - fTiming[x2]);
+        Tree ry      = addRegisters(y2, tmax - fTiming[y2]);
+        Tree res     = sigRegister(1, sigSelect2(rsel, rx, ry));
         fTiming[res] = tmax + 1;
         return res;
     }

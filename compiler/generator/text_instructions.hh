@@ -34,13 +34,17 @@
 #include "instructions.hh"
 #include "type_manager.hh"
 
-// Base class to textual visitor: C, C++, Cmajor, Codebox, CSharp, Dlang, JAX, Julia, Rust, wast
+// Base class to textual visitor: C, C++, Cmajor, Codebox, CSharp, Dlang, Julia, Linen, NNX, Rust,
+// wast
 
 class TextInstVisitor : public InstVisitor {
    protected:
     int                fTab;
     std::ostream*      fOut;
     bool               fFinishLine;
+    // writing the increment of a for loop : an index stays below the bound of its loop and
+    // cannot overflow, its addition is written plainly (the form OpenMP requires)
+    bool               fLoopIncrement = false;
     std::string        fObjectAccess;
     StringTypeManager* fTypeManager;
 
@@ -50,6 +54,25 @@ class TextInstVisitor : public InstVisitor {
             *fOut << end_line;
             tab(fTab, *fOut);
         }
+    }
+
+    // The non-finite constants as the target language spells them, for a single (float) or a
+    // double precision constant: the C macros by default
+    virtual NonFiniteNames nonFiniteNames(bool single) const { return gCNonFiniteNames; }
+
+    std::string floatLiteral(float val) const { return checkNonFinite(val, nonFiniteNames(true)); }
+    std::string doubleLiteral(double val) const
+    {
+        return checkNonFinite(val, nonFiniteNames(false));
+    }
+    std::string quadLiteral(long double val) const
+    {
+        return checkNonFinite(val, nonFiniteNames(false));
+    }
+    // A real given in double (a control's bounds), in the precision of the program
+    std::string realLiteral(double val) const
+    {
+        return (gGlobal->gFloatSize == 1) ? floatLiteral(float(val)) : doubleLiteral(val);
     }
 
     // To be adapted in subclasses
@@ -154,13 +177,13 @@ class TextInstVisitor : public InstVisitor {
         EndLine();
     }
 
-    virtual void visit(FloatNumInst* inst) { *fOut << checkFloat(inst->fNum); }
+    virtual void visit(FloatNumInst* inst) { *fOut << floatLiteral(inst->fNum); }
 
     virtual void visit(FloatArrayNumInst* inst)
     {
         char sep = '{';
         for (size_t i = 0; i < inst->fNumTable.size(); i++) {
-            *fOut << sep << checkFloat(inst->fNumTable[i]);
+            *fOut << sep << floatLiteral(inst->fNumTable[i]);
             sep = ',';
         }
         *fOut << '}';
@@ -182,37 +205,37 @@ class TextInstVisitor : public InstVisitor {
 
     virtual void visit(BoolNumInst* inst) { *fOut << ((inst->fNum) ? "true" : "false"); }
 
-    virtual void visit(DoubleNumInst* inst) { *fOut << checkDouble(inst->fNum); }
+    virtual void visit(DoubleNumInst* inst) { *fOut << doubleLiteral(inst->fNum); }
 
     virtual void visit(DoubleArrayNumInst* inst)
     {
         char sep = '{';
         for (size_t i = 0; i < inst->fNumTable.size(); i++) {
-            *fOut << sep << checkDouble(inst->fNumTable[i]);
+            *fOut << sep << doubleLiteral(inst->fNumTable[i]);
             sep = ',';
         }
         *fOut << '}';
     }
 
-    virtual void visit(QuadNumInst* inst) { *fOut << checkQuad(inst->fNum); }
+    virtual void visit(QuadNumInst* inst) { *fOut << quadLiteral(inst->fNum); }
 
     virtual void visit(QuadArrayNumInst* inst)
     {
         char sep = '{';
         for (size_t i = 0; i < inst->fNumTable.size(); i++) {
-            *fOut << sep << checkQuad(inst->fNumTable[i]);
+            *fOut << sep << quadLiteral(inst->fNumTable[i]);
             sep = ',';
         }
         *fOut << '}';
     }
 
-    virtual void visit(FixedPointNumInst* inst) { *fOut << checkFloat(inst->fNum); }
+    virtual void visit(FixedPointNumInst* inst) { *fOut << floatLiteral(inst->fNum); }
 
     virtual void visit(FixedPointArrayNumInst* inst)
     {
         char sep = '{';
         for (size_t i = 0; i < inst->fNumTable.size(); i++) {
-            *fOut << sep << checkFloat(inst->fNumTable[i]);
+            *fOut << sep << floatLiteral(inst->fNumTable[i]);
             sep = ',';
         }
         *fOut << '}';
@@ -285,10 +308,10 @@ class TextInstVisitor : public InstVisitor {
             if (special(gBinOpTable[a->fOpcode]->fName)) {
                 // to silence warnings we add also parentheses to special arguments
                 return true;
-            } else if ((p0 < p1) || ((inst->fOpcode == a->fOpcode) &&
-                                     gBinOpTable[inst->fOpcode]->fAssociativity)) {
-                // no parentheses for higher priority right arguments or in case of associative
-                // operation
+            } else if (p0 < p1) {
+                // no parentheses for higher priority right arguments ; a right argument of the
+                // same operation keeps them : a + (b + c) is not (a + b) + c in floating point,
+                // and the order of the operands is the association the analysis bounded
                 return false;
             } else {
                 return true;
@@ -456,8 +479,10 @@ class TextInstVisitor : public InstVisitor {
         *fOut << "; ";
         inst->fEnd->accept(this);
         *fOut << "; ";
+        fLoopIncrement = true;
         inst->fIncrement->accept(this);
-        fFinishLine = true;
+        fLoopIncrement = false;
+        fFinishLine    = true;
         *fOut << ") {";
         fTab++;
         tab(fTab, *fOut);

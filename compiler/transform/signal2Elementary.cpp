@@ -59,7 +59,7 @@ void Signal2Elementary::visit(Tree sig)
     Tree   size, gen, wi, ws, tbl, ri, c, sel, x, y, z, var, le, label, ff, largs, type, name, file,
         sf;
 
-    if (getUserData(sig)) {
+    if (sigXtendedData(sig)) {
         for (Tree b : sig->branches()) {
             self(b);
         }
@@ -208,6 +208,25 @@ void Signal2Elementary::visit(Tree sig)
         return;
     } else if (isSigControl(sig, x, y)) {
         self(x), self(y);
+        return;
+    }
+
+    // the compound operations
+    else if (isSigFrac(sig, x) || isSigCfrac(sig, x) || isSigTpt(sig, x) || isSigNeg(sig, x)) {
+        self(x);
+        return;
+    } else if (isSigMix(sig, c, x, y)) {
+        self(c), self(x), self(y);
+        return;
+    } else if (isSigPhase(sig, x, y) || isSigIRM(sig, x, y)) {
+        self(x), self(y);
+        return;
+    } else if (isSigBpf(sig)) {
+        for (Tree t : sig->branches()) self(t);
+        return;
+    } else if (tvec terms; isSigSum(sig, terms) || isSigProd(sig, terms) || isSigFIR(sig, terms) ||
+                           isSigIIR(sig, terms)) {
+        for (Tree t : terms) self(t);
         return;
     }
 

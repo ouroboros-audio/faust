@@ -1,4 +1,4 @@
-/* Copyright 2023 Yann ORLAREY
+/* Copyright 2020-2026 Yann Orlarey, Agathe Herrou, Stéphane Letz
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -20,12 +20,12 @@
 #include "check.hh"
 #include "interval_algebra.hh"
 #include "interval_def.hh"
+#include "directed_rounding.hh"
 
 namespace itv {
 //------------------------------------------------------------------------------------------
 // Interval And
 // interval And(const interval& x, const interval& y);
-// void testAnd();
 
 //----------------------booleans&bits--------------------------------------
 inline int bitmask(double x)
@@ -45,35 +45,6 @@ bool isBitMask(int x)
     return ((x + 1) & x) == 0;
 }
 
-// A&B <= B et A&B <= A
-// inline interval operator&(const interval& x, const interval& y)
-// {
-//     if (x.valid && y.valid) {
-//         if (x.lo >= 0 && y.lo >= 0) {
-//             return interval(0, bitmask(x.hi) & bitmask(y.hi));
-//         } else if (y.lo >= 0) {
-//             return interval(0, bitmask(y.hi));
-//         } else if (x.lo >= 0) {
-//             return interval(0, bitmask(y.hi));
-//         } else {
-//             return interval();
-//         }
-//     } else if (x.valid && x.lo >= 0) {
-//         return interval(0, bitmask(x.hi));
-//     } else if (y.valid && y.lo >= 0) {
-//         return interval(0, bitmask(y.hi));
-//     } else {
-//         return interval();
-//     }
-// }
-static double myAnd(double x, double y)
-{
-    int a = saturatedIntCast(x);
-    int b = saturatedIntCast(y);
-    int c = a & b;
-    return double(c);
-}
-
 // we assume mask = 2^n-1
 // periodicity 2^n
 // resulting interval <= [0..mask]
@@ -89,7 +60,7 @@ interval bmAnd(const interval& x, int mask)
     int p  = mask + 1;
 
     if (w >= p) {
-        return interval{0, double(mask)};
+        return interval{0, double(mask), 0};
     }
 
     // shit x to be positive
@@ -100,13 +71,13 @@ interval bmAnd(const interval& x, int mask)
     hi = lo + w;
 
     if (hi < p) {
-        return interval{double(lo), double(hi)};
+        return interval{double(lo), double(hi), 0};
     }
 
-    return interval{0, double(mask)};
+    return interval{0, double(mask), 0};
 }
 /*
-interval interval_algebra::And(const interval& x, const interval& y)
+interval interval_algebra::And(const interval& x, const interval& y) const
 {
     if (x.isEmpty() || y.isEmpty()) return {};
     if (x.isconst()) {
@@ -127,8 +98,15 @@ interval interval_algebra::And(const interval& x, const interval& y)
 */
 
 // BRUTE FORCE
-interval interval_algebra::And(const interval& x, const interval& y)
+// Numeric kernel: enclose int32 bitwise operations after integer conversion.
+// Normalize widened integers before bit analysis; empty stays empty.
+// Floating inputs are truncated and nonempty results remain integer.
+interval interval_algebra::numericAnd(const interval& xInput, const interval& yInput) const
 {
+    // Bitwise results are int32 even for floating inputs; IntCast also recovers
+    // the full signed hull of widened integer operands before bit analysis.
+    const interval x = xInput.lsb() >= 0 ? detail::int32Hull(xInput) : IntCast(xInput);
+    const interval y = yInput.lsb() >= 0 ? detail::int32Hull(yInput) : IntCast(yInput);
     if (x.isEmpty() || y.isEmpty()) {
         return empty();
     }
@@ -170,26 +148,5 @@ interval interval_algebra::And(const interval& x, const interval& y)
     return {double(z.lo), double(z.hi),
             // std::max(precision, std::max(precisionx, precisiony))
             precision};
-}
-
-void interval_algebra::testAnd()
-{
-    analyzeBinaryMethod(10, 2000, "And", interval(0, 257, 0), singleton(12), myAnd,
-                        &interval_algebra::And);
-    analyzeBinaryMethod(10, 2000, "And", interval(-1000, -800, 0), singleton(12), myAnd,
-                        &interval_algebra::And);
-    analyzeBinaryMethod(10, 2000, "And", interval(-1000, -800, 0), singleton(12), myAnd,
-                        &interval_algebra::And);
-    analyzeBinaryMethod(10, 2000, "And", interval(-128, 128, 0), singleton(127), myAnd,
-                        &interval_algebra::And);
-    analyzeBinaryMethod(10, 2000, "And", interval(0, 1000, 0), interval(63, 127), myAnd,
-                        &interval_algebra::And);
-    analyzeBinaryMethod(10, 2000, "And", interval(-1000, 1000, 0), interval(63, 127), myAnd,
-                        &interval_algebra::And);
-    analyzeBinaryMethod(10, 2000, "And", interval(10, 20, 0), singleton(0), myAnd,
-                        &interval_algebra::And);
-    analyzeBinaryMethod(10, 2000, "And", singleton(0), interval(15, 25, 0), myAnd,
-                        &interval_algebra::And);
-    analyzeBinaryMethod(10, 2000, "And", singleton(0), singleton(0), myAnd, &interval_algebra::And);
 }
 }  // namespace itv

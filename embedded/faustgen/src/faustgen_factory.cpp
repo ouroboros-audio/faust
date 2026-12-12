@@ -3,16 +3,16 @@
  Copyright (C) 2012-2024 GRAME, Centre National de Creation Musicale
  ---------------------------------------------------------------------
  This Architecture section is free software; you can redistribute it
- and/or modify it under the terms of the GNU General Public License
- as published by the Free Software Foundation; either version 3 of
+ and/or modify it under the terms of the GNU Lesser General Public License
+ as published by the Free Software Foundation; either version 2.1 of
  the License, or (at your option) any later version.
  
  This program is distributed in the hope that it will be useful,
  but WITHOUT ANY WARRANTY; without even the implied warranty of
  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- GNU General Public License for more details.
+ GNU Lesser General Public License for more details.
  
- You should have received a copy of the GNU General Public License
+ You should have received a copy of the GNU Lesser General Public License
  along with this program; If not, see <http://www.gnu.org/licenses/>.
  
  EXCEPTION : As a special exception, you may create a larger work
@@ -30,11 +30,13 @@
 #endif
 
 #include "faustgen_factory.h"
+#include "faustgen_cache.h"
 #include "faustgen~.h"
 
 #include <cctype>
 #include <faust/dsp/libfaust.h>
 #include <faust/dsp/poly-dsp.h>
+#include <faust/dsp/wasm-dsp.h>
 
 using namespace std;
 
@@ -200,6 +202,7 @@ faustgen_factory::faustgen_factory(const string& name)
     fOptLevel = LLVM_OPTIMIZATION;
     fSoundUI = nullptr;
     fSampleFormat = kNone;
+    fSVGReady = false;
     
 #ifdef __APPLE__
     // OSX only : access to the fautgen~ bundle
@@ -275,15 +278,19 @@ void faustgen_factory::free_bitcode()
 {
     if (fBitCode) {
         sysmem_freehandle(fBitCode);
-        fBitCodeSize = 0;
-        fBitCode = nullptr;
     }
+    fBitCodeSize = 0;
+    fBitCode = nullptr;
 }
 
 // Free all DSP instances and delete the current DSP factory
 void faustgen_factory::free_dsp_factory()
 {
-    lock_audio();
+    // No object may compute while the factory goes: all their audio mutexes, then the UI one,
+    // in the order of every other user (an object's audio, then the UI)
+    for (const auto& it : fInstances) {
+        it->lock_audio();
+    }
     lock_ui();
     {
         // Free all instances
@@ -297,8 +304,12 @@ void faustgen_factory::free_dsp_factory()
     #endif
         fDSPfactory = nullptr;
     }
+    // The diagram drawn for this DSP, if any, is drawn again when asked
+    fSVGReady = false;
     unlock_ui();
-    unlock_audio();
+    for (const auto& it : fInstances) {
+        it->unlock_audio();
+    }
 }
 
 // Recreate an LLVM/Interp factory from cached bitcode
@@ -332,9 +343,6 @@ dsp_factory* faustgen_factory::create_factory_from_sourcecode()
 {
     char name_app[64];
     snprintf(name_app, 64, "faustgen-%d", fFaustNumber);
-    
-    // To be sure we get a correct SVG diagram...
-    remove_svg();
     
     default_compile_options();
     print_compile_options();
@@ -377,9 +385,96 @@ dsp_factory* faustgen_factory::create_factory_from_sourcecode()
     }
 }
 
+// Write 'content' to 'path' through a temporary file renamed over it: a phone loading the
+// file while it is written gets the old one or the new one, never half of one.
+// On Windows, rename fails when the destination exists, as it does from the second DSP on:
+// MoveFileEx replaces it (as faustgen_cache::write does).
+static bool write_file_atomically(const std::string& path, const std::string& content)
+{
+    std::string temporary = path + ".tmp";
+    {
+        std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+        if (!out) return false;
+        out.write(content.data(), content.size());
+        if (!out) return false;
+    }
+#ifdef WIN32
+    bool renamed = MoveFileExA(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+    bool renamed = std::rename(temporary.c_str(), path.c_str()) == 0;
+#endif
+    if (!renamed) {
+        std::remove(temporary.c_str());
+        return false;
+    }
+    return true;
+}
+
+// Compile the source to wasm for the phones and write it in 'folder'
+bool faustgen_factory::write_wasm(const std::string& folder, bool poly, std::string& error)
+{
+    if (!fSourceCode || fSourceCodeSize == 0) {
+        error = "no source code";
+        return false;
+    }
+    // The name of the LLVM compilation (create_factory_from_sourcecode), so that both
+    // compilations give the controls the same paths
+    char name_app[64];
+    snprintf(name_app, 64, "faustgen-%d", fFaustNumber);
+    
+    // The library paths and the 'compileoptions' options, as for LLVM, but those only LLVM
+    // reads; and the flush to zero faustwasm compiles with
+    std::vector<std::string> options;
+    for (const auto& path : fLibraryPath) {
+        options.push_back("-I");
+        options.push_back(path);
+    }
+    for (size_t i = 0; i < fOptions.size(); i++) {
+        if (fOptions[i] == "-opt") {
+            i++;
+            continue;
+        }
+        options.push_back(fOptions[i]);
+    }
+    options.push_back("-ftz");
+    options.push_back("2");
+    std::vector<const char*> argv;
+    for (const auto& option : options) argv.push_back(option.c_str());
+    argv.push_back(nullptr);
+    
+    // Internal memory for a mono DSP, external memory for the voices of a polyphonic one
+    wasm_dsp_factory* factory = createWasmDSPFactoryFromString(name_app, *fSourceCode, int(options.size()),
+                                                               argv.data(), error, !poly);
+    if (!factory) {
+        if (error.empty()) error = "wasm compilation failed";
+        return false;
+    }
+    std::string module = writeWasmDSPFactoryToBitcode(factory);
+    std::string json = factory->getJSON();
+    deleteWasmDSPFactory(factory);
+    if (module.empty() || json.empty()) {
+        // A libfaust older than the one where this API works without wasmtime
+        error = "no wasm module or JSON from libfaust";
+        return false;
+    }
+    // The module first: a phone told of the new JSON finds the module that goes with it
+    if (!write_file_atomically(folder + "/dsp-module.wasm", module)
+        || !write_file_atomically(folder + "/dsp-meta.json", json)) {
+        error = "cannot write in " + folder;
+        return false;
+    }
+    return true;
+}
+
 // Instantiate a DSP with optional polyphony and sample-format adaptation
 ::dsp* faustgen_factory::create_dsp_instance(int nvoices)
 {
+    // No code could be compiled (create_dsp_aux): a silent DSP keeping the current inputs and outputs
+    if (!fDSPfactory) {
+        fLastVoices = 0;
+        return new silent_dsp(m_siginlets, m_sigoutlets);
+    }
+    
     ::dsp* dsp = fDSPfactory->createDSPInstance();
     
     // Check 'nvoices' metadata
@@ -400,6 +495,7 @@ dsp_factory* faustgen_factory::create_factory_from_sourcecode()
     if (nvoices > 0) {
         dsp = new mydsp_poly(dsp, nvoices, true);
     }
+    fLastVoices = nvoices;
     
     return dsp;
 }
@@ -417,8 +513,9 @@ dsp_factory* faustgen_factory::create_factory_from_sourcecode()
         goto end;
     }
     
-    // Tries to create from bitcode
-    if (fBitCodeSize > 0) {
+    // Tries to create from bitcode: the machine code already compiled from this source with
+    // these options, kept in the disk cache by any faustgen~ (faustgen_cache.h)
+    if ((fBitCodeSize > 0) || restore_from_cache()) {
         fDSPfactory = create_factory_from_bitcode();
         if (fDSPfactory) {
             dsp = create_dsp_instance();
@@ -434,6 +531,7 @@ dsp_factory* faustgen_factory::create_factory_from_sourcecode()
     if (fSourceCodeSize > 0) {
         fDSPfactory = create_factory_from_sourcecode();
         if (fDSPfactory) {
+            save_to_cache();
             dsp = create_dsp_instance();
             FaustPluginMeta meta(dsp);
             post("Compilation from source code succeeded, %i input(s), %i output(s)", dsp->getNumInputs(), dsp->getNumOutputs());
@@ -450,8 +548,16 @@ dsp_factory* faustgen_factory::create_factory_from_sourcecode()
     fDSPfactory = createDSPFactoryFromString("default", DEFAULT_CODE, 0, 0, getTarget(), error, 0);
 #endif
     
-    dsp = create_dsp_instance();
-    post("Allocation of default DSP succeeded, %i input(s), %i output(s)", dsp->getNumInputs(), dsp->getNumOutputs());
+    if (fDSPfactory) {
+        dsp = create_dsp_instance();
+        post("Allocation of default DSP succeeded, %i input(s), %i output(s)", dsp->getNumInputs(), dsp->getNumOutputs());
+    } else {
+        // libfaust cannot compile anything: the object stays silent instead of crashing Max
+        dsp = create_dsp_instance();
+        post("Even the default DSP cannot be compiled : %s", error.c_str());
+        post("The object stays silent, %i input(s), %i output(s) : check the libfaust and LLVM faustgen~ is built with",
+             dsp->getNumInputs(), dsp->getNumOutputs());
+    }
     
 end:
     assert(dsp);
@@ -514,25 +620,24 @@ void faustgen_factory::default_compile_options()
     // Clear and set default value
     fCompileOptions.clear();
     fSampleFormat = kNone;
+    fOptLevel = LLVM_OPTIMIZATION;
     
-    // Add -svg to current compile options
-    add_compile_option("-svg");
-    
-    // All library paths
+    // All library paths (the SVG diagram is drawn on demand only, by generate_svg)
     for (const auto& it1 : fLibraryPath) {
         add_compile_option("-I", it1);
     }
-    
-    // Draw path
-    add_compile_option("-O", fDrawPath);
     
     // All options set in the 'compileoptions' message
     StringVectorIt it;
     for (it = fOptions.begin(); it != fOptions.end(); it++) {
         // '-opt v' : parsed for LLVM optimization level
         if (*it == "-opt") {
-            it++;
-            fOptLevel = atoi((*it).c_str());
+            if (++it != fOptions.end()) {
+                fOptLevel = atoi((*it).c_str());
+            } else {
+                post("Missing value after -opt, using default optimization level");
+                break;
+            }
         } else if (*it == "-single") {
             fSampleFormat = kFloat;
             add_compile_option(*it);
@@ -583,9 +688,30 @@ void faustgen_factory::load_library_paths(t_dictionary* d)
     }
 }
 
+void faustgen_factory::load_compile_options(t_dictionary* d)
+{
+    // Load fOptions: options like '-pn <name>' define which DSP is compiled from the source,
+    // so they are needed when the cache is ignored. Older patches have none.
+    fOptions.clear();
+    int i = 0;
+    const char* read_compile_option;
+    char compile_option[32];
+
+    while (true) {
+        snprintf(compile_option, 32, "compile_option%d", i++);
+        t_max_err err = dictionary_getstring(d, gensym(compile_option), &read_compile_option);
+        if (err == MAX_ERR_NONE) {
+            fOptions.push_back(read_compile_option);
+        } else {
+            break;
+        }
+    }
+}
+
 void faustgen_factory::default_source_code()
 {
     // Otherwise tries to create from default source code
+    free_sourcecode();
     fSourceCodeSize = strlen(DEFAULT_SOURCE_CODE);
     fSourceCode = sysmem_newhandleclear(fSourceCodeSize + 1);
     sysmem_copyptr(DEFAULT_SOURCE_CODE, *fSourceCode, fSourceCodeSize);
@@ -595,102 +721,67 @@ void faustgen_factory::load_source_code(t_dictionary* d)
 {
     // Load all library paths
     load_library_paths(d);
+
+    // getfromdictionary can be called more than once on the same factory.
+    free_sourcecode();
     
     // Read sourcecode size key
-    t_max_err err = dictionary_getlong(d, gensym("sourcecode_size"), (t_atom_long*)&fSourceCodeSize);
-    if (err != MAX_ERR_NONE) {
+    t_atom_long source_code_size = 0;
+    t_max_err err = dictionary_getlong(d, gensym("sourcecode_size"), &source_code_size);
+    if ((err != MAX_ERR_NONE) || (source_code_size < 0)) {
         default_source_code();
         return;
     }
     
-    // If OK read sourcecode
-    fSourceCode = sysmem_newhandleclear(fSourceCodeSize + 1);           // We need to use a size larger by one for the null terminator
-    const char* sourcecode;
+    // Read and validate the dictionary string before allocating/copying it.
+    const char* sourcecode = nullptr;
     err = dictionary_getstring(d, gensym("sourcecode"), &sourcecode);   // The retrieved pointer references the string in the dictionary, it is not a copy.
-    if (err == MAX_ERR_NONE) {
+    const size_t source_length = (sourcecode) ? strlen(sourcecode) : 0;
+    if ((err == MAX_ERR_NONE) && sourcecode
+        && ((source_length == static_cast<size_t>(source_code_size))
+            || (source_length + 1 == static_cast<size_t>(source_code_size)))) {
+        // Older file-import paths persisted the handle size, including the
+        // terminator. Normalize both representations to the text byte count.
+        fSourceCodeSize = static_cast<long>(source_length);
+        fSourceCode = sysmem_newhandleclear(fSourceCodeSize + 1);        // Keep room for the null terminator.
         sysmem_copyptr(sourcecode, *fSourceCode, fSourceCodeSize);
         return;
     }
-
-    // Cleanup the failed allocation before
-    sysmem_freehandle(fSourceCode);
-    fSourceCode = nullptr;
-    fSourceCodeSize = 0;
     
     // Falling back to default source
     default_source_code();
 }
 
-// Load factory settings from a saved Max dictionary
+// Load factory settings from a saved Max dictionary: the source, the library paths and the
+// compile options. The compiled code is not in the patch: create_dsp_aux finds it in the disk
+// cache, or compiles the source ('machinecode' keys of older patches are ignored)
 void faustgen_factory::getfromdictionary(t_dictionary* d)
 {
-    // Read machine serial number
-    const char* serial_number;
-    t_max_err err = dictionary_getstring(d, gensym("serial_number"), &serial_number);
-    if ((err != MAX_ERR_NONE) || (strcmp(serial_number, getSerialNumber().c_str()) != 0)) {
-        post("Patch compiled on another machine or another CPU architecture, so ignore bitcode, force recompilation and use default compileoptions");
-        goto read_sourcecode;
-    }
-    
-    // Read sourcecode "version" key
-    const char* faustgen_version;
-    err = dictionary_getstring(d, gensym("version"), &faustgen_version);
-    
-    if (err != MAX_ERR_NONE) {
-        post("Cannot read \"version\" key, so ignore bitcode, force recompilation and use default compileoptions");
-        goto read_sourcecode;
-    } else if (strcmp(faustgen_version, FAUSTGEN_VERSION) != 0) {
-        post("Older version of faustgen~/mc.faustgen~ (%s versus %s), so ignore bitcode, force recompilation and use default compileoptions", FAUSTGEN_VERSION, faustgen_version);
-        goto read_sourcecode;
-    }
-    
-    // Read fSampleFormat version
-    err = dictionary_getlong(d, gensym("sample_format"), (t_atom_long*)&fSampleFormat);
-    if (err != MAX_ERR_NONE) {
-        fSampleFormat = kNone;
-    }
-    
-    // Read bitcode size key
-    err = dictionary_getlong(d, gensym("machinecode_size"), (t_atom_long*)&fBitCodeSize);
-    if (err != MAX_ERR_NONE) {
-        fBitCodeSize = 0;
-        goto read_sourcecode;
-    }
-    
-    // If OK read bitcode
-    fBitCode = sysmem_newhandleclear(fBitCodeSize + 1);             // We need to use a size larger by one for the null terminator
-    const char* bitcode;
-    err = dictionary_getstring(d, gensym("machinecode"), &bitcode); // The retrieved pointer references the string in the dictionary, it is not a copy.
-    if (err == MAX_ERR_NONE) {
-        sysmem_copyptr(bitcode, *fBitCode, fBitCodeSize);
-        return;
-    }
+    // A dictionary may be applied repeatedly to an existing named factory:
+    // never keep the code compiled for the previous one, nor its diagram
+    free_bitcode();
+    fSVGReady = false;
+    fSampleFormat = kNone;
 
-    // Cleanup the failed allocation before falling back
-    sysmem_freehandle(fBitCode);
-    fBitCode = nullptr;
-    fBitCodeSize = 0;
-    
-read_sourcecode:
+    load_compile_options(d);
     load_source_code(d);
+
+    // Rebuild the effective option list, shown by 'View compile options', used to generate
+    // codebox, and giving the sample format of the code
+    default_compile_options();
 }
 
 // Called when saving the Max patcher
 // This function saves the necessary data inside the JSON file (Faust sourcecode)
-// Persist factory version, paths, source, and bitcode into the patcher dictionary
+// Persist factory version, paths, compile options and source into the patcher dictionary
+// (the compiled code stays in the disk cache)
 void faustgen_factory::appendtodictionary(t_dictionary* d)
 {
-    post("Saving object version, library_path, sourcecode and bitcode...");
-    
-    // Write machine serial number
-    dictionary_appendstring(d, gensym("serial_number"), getSerialNumber().c_str());
-    
+    post("Saving object version, library_path, compile options and sourcecode...");
+
     // Write faustgen~ version
     dictionary_appendstring(d, gensym("version"), FAUSTGEN_VERSION);
-    
-    // Write fSampleFormat version
-    dictionary_appendlong(d, gensym("sample_format"), fSampleFormat);
-    
+
     // Write fLibraryPath
     int i = 0;
     for (const auto &it : fLibraryPath) {
@@ -699,22 +790,75 @@ void faustgen_factory::appendtodictionary(t_dictionary* d)
         dictionary_appendstring(d, gensym(library_path), it.c_str());
     }
     
+    // Write fOptions, one key per option since an option may contain spaces
+    i = 0;
+    for (const auto& it : fOptions) {
+        char compile_option[32];
+        snprintf(compile_option, 32, "compile_option%d", i++);
+        dictionary_appendstring(d, gensym(compile_option), it.c_str());
+    }
+    
     // Write source code
-    if (fSourceCodeSize) {
+    if (fSourceCode && (fSourceCodeSize > 0)) {
         dictionary_appendlong(d, gensym("sourcecode_size"), fSourceCodeSize);
         dictionary_appendstring(d, gensym("sourcecode"), *fSourceCode);
     }
-    
-    // Write bitcode
-    if (fDSPfactory) {
-        // Alternate model using machine code
-    #ifdef INTERP_BACKEND
-        string machinecode = writeInterpreterDSPFactoryToBitcode(static_cast<interpreter_dsp_factory*>(fDSPfactory));
-    #else
-        string machinecode = writeDSPFactoryToMachine(static_cast<llvm_dsp_factory*>(fDSPfactory), getTarget());
-    #endif
-        dictionary_appendlong(d, gensym("machinecode_size"), machinecode.size());
-        dictionary_appendstring(d, gensym("machinecode"), machinecode.c_str());
+}
+
+// The key of the code compiled from fSourceCode with fOptions: everything the machine code
+// depends on (faustgen~, libfaust and LLVM versions, machine and target, backend, source,
+// options, library paths), each field preceded by its length, then hashed
+string faustgen_factory::cache_key()
+{
+    stringstream key;
+    auto field = [&key](const string& value) { key << value.size() << ':' << value << '\n'; };
+    field(FAUSTGEN_VERSION);
+    field(getCLibFaustVersion());
+    field(getSerialNumber());
+    field(getTarget());
+#ifdef INTERP_BACKEND
+    field("interpreter");
+#else
+    field("llvm");
+#endif
+    field(get_sourcecode());
+    for (const auto& it : fOptions) {
+        field(it);
+    }
+    key << "--\n";
+    for (const auto& it : fLibraryPath) {
+        field(it);
+    }
+    return generateSHA1(key.str());
+}
+
+// Use as fBitCode the machine code compiled from this source with fOptions, found in the cache
+bool faustgen_factory::restore_from_cache()
+{
+    // The option list and the sample format of these options
+    default_compile_options();
+    string machine_code;
+    if (!faustgen_cache::read(cache_key(), machine_code)) {
+        return false;
+    }
+    free_bitcode();
+    fBitCodeSize = machine_code.size();
+    fBitCode = sysmem_newhandleclear(fBitCodeSize + 1);
+    sysmem_copyptr(machine_code.c_str(), *fBitCode, fBitCodeSize);
+    post("Machine code compiled with these compile options found in the cache, so no recompilation");
+    return true;
+}
+
+// Keep in the cache the machine code of fDSPfactory, just compiled from source with fOptions
+void faustgen_factory::save_to_cache()
+{
+#ifdef INTERP_BACKEND
+    string machine_code = writeInterpreterDSPFactoryToBitcode(static_cast<interpreter_dsp_factory*>(fDSPfactory));
+#else
+    string machine_code = writeDSPFactoryToMachine(static_cast<llvm_dsp_factory*>(fDSPfactory), getTarget());
+#endif
+    if (!faustgen_cache::write(cache_key(), machine_code, fDSPfactory->getLibraryList())) {
+        post("Compiled code cannot be written in the cache '%s'", faustgen_cache::directory().c_str());
     }
 }
 
@@ -769,23 +913,64 @@ void faustgen_factory::remove_svg()
     system(command);
 }
 
-// Ensure an SVG exists (compiling if needed) then open it
+// Draw the block diagram of the current source in '<fDrawPath>faustgen-<n>-svg', without
+// compiling it: with '-e', libfaust stops after the evaluation of 'process', where the diagram
+// is drawn, and writes the expanded source, removed at once. A diagram may take hundreds of
+// megabytes, so it is drawn only when asked (display_svg), never at each compilation
+bool faustgen_factory::generate_svg()
+{
+    if (fDrawPath.empty() || !isSafePathSegment(fDrawPath)) {
+        post("Unsafe or missing draw path, cannot generate SVG");
+        return false;
+    }
+    if (!fSourceCode || fSourceCodeSize == 0) {
+        post("No DSP source code to draw");
+        return false;
+    }
+    // The name of the compilations (create_factory_from_sourcecode), which names the folder
+    char name_app[64];
+    snprintf(name_app, 64, "faustgen-%d", fFaustNumber);
+    string expanded = string(name_app) + "-expanded.dsp";
+
+    // The library paths and the 'compileoptions' options, but those only LLVM reads
+    vector<string> options = {"-svg", "-e", "-O", fDrawPath, "-o", expanded};
+    for (const auto& path : fLibraryPath) {
+        options.push_back("-I");
+        options.push_back(path);
+    }
+    for (size_t i = 0; i < fOptions.size(); i++) {
+        if (fOptions[i] == "-opt") {
+            i++;
+            continue;
+        }
+        options.push_back(fOptions[i]);
+    }
+    vector<const char*> argv;
+    for (const auto& option : options) argv.push_back(option.c_str());
+    argv.push_back(nullptr);
+
+    string error;
+    generateAuxFilesFromString(name_app, *fSourceCode, int(options.size()), argv.data(), error);
+    remove((fDrawPath + expanded).c_str());
+
+    // With '-e' libfaust returns no factory: the diagram itself tells whether it was drawn
+    if (!ifstream(fDrawPath + name_app + "-svg/process.svg")) {
+        post("SVG diagram cannot be generated : %s", error.c_str());
+        return false;
+    }
+    return true;
+}
+
+// Draw the SVG diagram if it is not drawn yet for the current DSP, then open it
 void faustgen_factory::display_svg()
 {
-    // Try to open SVG svg diagram file inside a web browser
-    if (!try_open_svg()) {
-        
-        post("SVG diagram not available, recompile to produce it");
-        
-        // Force recompilation to produce it
-        dsp_factory* factory = create_factory_from_sourcecode();
-    #ifdef INTERP_BACKEND
-        deleteInterpreterDSPFactory(static_cast<interpreter_dsp_factory*>(factory));
-    #else
-        deleteDSPFactory(static_cast<llvm_dsp_factory*>(factory));
-    #endif
-        
-        // Open the SVG diagram file inside a web browser
+    // Drawn for this DSP and still there: opened as it is
+    if (fSVGReady && try_open_svg()) {
+        return;
+    }
+    remove_svg();
+    fSVGReady = generate_svg();
+    if (fSVGReady) {
         open_svg();
     }
 }
@@ -999,7 +1184,9 @@ void faustgen_factory::compile_file(t_filehandle file_handle, short path, char* 
     sysfile_readtextfile(file_handle, fSourceCode, 0, (t_sysfile_text_flags)(TEXT_LB_UNIX | TEXT_NULL_TERMINATE));
     sysfile_setpos(file_handle, SYSFILE_FROMSTART, 0);
     
-    fSourceCodeSize = sysmem_handlesize(fSourceCode);
+    // sysmem_handlesize may include the trailing byte added by
+    // TEXT_NULL_TERMINATE; persisted source sizes count text bytes only.
+    fSourceCodeSize = strlen(*fSourceCode);
     
     // Add DSP file enclosing folder pathname in the '-I' list
     char full_path[MAX_FILENAME_CHARS];
@@ -1020,7 +1207,7 @@ void faustgen_factory::compile_file(t_filehandle file_handle, short path, char* 
 void faustgen_factory::read(long inlet, t_symbol* s)
 {
     long type = 'TEXT';
-    t_filehandle file_handle;
+    t_filehandle file_handle = 0;
     char file_name[MAX_FILENAME_CHARS];
     short path;
     
@@ -1046,11 +1233,12 @@ void faustgen_factory::read(long inlet, t_symbol* s)
     t_max_err err = path_opensysfile(file_name, path, &file_handle, READ_PERM);
     if (err) {
         post("Faust DSP file '%s' cannot be opened", file_name);
-    } else if (is_new(file_handle, file_name)) {
-        compile_file(file_handle, path, file_name);
+    } else {
+        if (is_new(file_handle, file_name)) {
+            compile_file(file_handle, path, file_name);
+        }
+        sysfile_close(file_handle);
     }
-    
-    sysfile_close(file_handle);
 }
 
 // Save current Faust source code to disk using dialog or provided path

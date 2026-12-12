@@ -3,16 +3,16 @@
     Copyright (C) 2003-2011 GRAME, Centre National de Creation Musicale
     ---------------------------------------------------------------------
     This Architecture section is free software; you can redistribute it
-    and/or modify it under the terms of the GNU General Public License
-    as published by the Free Software Foundation; either version 3 of
+    and/or modify it under the terms of the GNU Lesser General Public License
+    as published by the Free Software Foundation; either version 2.1 of
     the License, or (at your option) any later version.
 
     This program is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-    GNU General Public License for more details.
+    GNU Lesser General Public License for more details.
 
-    You should have received a copy of the GNU General Public License
+    You should have received a copy of the GNU Lesser General Public License
     along with this program; If not, see <http://www.gnu.org/licenses/>.
 
     EXCEPTION : As a special exception, you may create a larger work
@@ -231,13 +231,12 @@ double rdtsc2sec(double clk)
 }
     
 /**
- * Converts RDTSC clocks into Megabytes/seconds according to the
- * number of frames processed during the period, the number of channels
- * and 4 bytes samples.
+ * Converts RDTSC clocks into Mframes/sec (millions of frames per second)
+ * according to the number of frames processed during the period.
  */
-double megapersec(int frames, int chans, uint64 clk)
+double megaframespersec(int frames, uint64 clk)
 {
-	return double(frames*chans*4)/double(1024*1024*rdtsc2sec(clk));
+	return double(frames)/(1e6*rdtsc2sec(clk));
 }
 
     
@@ -253,7 +252,7 @@ static uint64 meanValue(vector<uint64>::const_iterator a, vector<uint64>::const_
 }   
 
 /**
- * Print the median value (in Megabytes/second) of KMESURE
+ * Print the median value (in Mframes/sec) of KMESURE
  * throughputs measurements
  */
 void printstats(const char* applname, int bsize, int ichans, int ochans)
@@ -276,11 +275,11 @@ void printstats(const char* applname, int bsize, int ichans, int ochans)
   
     //printing
     cout << applname
-         << '\t' << megapersec(bsize, ichans+ochans, meaval00) 
-         << '\t' << megapersec(bsize, ichans+ochans, meaval25) 
-         << '\t' << megapersec(bsize, ichans+ochans, meaval50) 
-         << '\t' << megapersec(bsize, ichans+ochans, meaval75) 
-         << '\t' << megapersec(bsize, ichans+ochans, meaval100) 
+         << '\t' << megaframespersec(bsize, meaval00) 
+         << '\t' << megaframespersec(bsize, meaval25) 
+         << '\t' << megaframespersec(bsize, meaval50) 
+         << '\t' << megaframespersec(bsize, meaval75) 
+         << '\t' << megaframespersec(bsize, meaval100) 
          << endl;
     
 }

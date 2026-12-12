@@ -202,6 +202,19 @@ void AssemblyScriptCodeContainer::produceClass()
     *fOut << "// Language: AssemblyScript (experimental)";
     tab(n, *fOut);
 
+    tab(n, *fOut);
+    *fOut << "function isinff(x: f32): bool { return x == Infinity || x == -Infinity; }";
+    tab(n, *fOut);
+    *fOut << "function isinf(x: f64): bool { return x == Infinity || x == -Infinity; }";
+    tab(n, *fOut);
+    // Math.round uses ties toward +infinity; Faust uses ties away from zero.
+    *fOut << "function faust_roundf(x: f32): f32 { "
+             "return copysign<f32>(Mathf.round(Mathf.abs(x)), x); }";
+    tab(n, *fOut);
+    *fOut << "function faust_round(x: f64): f64 { "
+             "return copysign<f64>(Math.round(Math.abs(x)), x); }";
+    tab(n, *fOut);
+
     // Generate module-level helper functions first.
     // In-class methods are emitted later in `export class <name>`.
     gGlobal->gAssemblyScriptVisitor->Tab(n);
@@ -342,7 +355,7 @@ void AssemblyScriptCodeContainer::produceMetadata(int tabs)
             *fOut << "m.declare(\"" << *(i.first) << "\", " << **(i.second.begin()) << ");";
             tab(tabs + 1, *fOut);
         } else {
-            for (set<Tree>::iterator j = i.second.begin(); j != i.second.end(); j++) {
+            for (set<Tree, treeorder>::iterator j = i.second.begin(); j != i.second.end(); j++) {
                 if (j == i.second.begin()) {
                     *fOut << "m.declare(\"" << *(i.first) << "\", " << **j << ");";
                 } else {

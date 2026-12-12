@@ -20,12 +20,17 @@
  ************************************************************************/
 
 #include "signalRenderer.hh"
+#include "lowerNormalForm.hh"
 #include "compatibility.hh"  // For basename, pathToContent
 #include "xtended.hh"
 
+#include <cmath>
+#include <cstdint>
 #include <iostream>
+#include <map>
 #include <string>
 #include <vector>
+#include "global.hh"
 
 using namespace std;
 
@@ -123,7 +128,7 @@ void SignalRenderer<REAL>::compute(int count, FAUSTFLOAT** inputs, FAUSTFLOAT** 
         int  chan        = 0;
         Tree output_list = fOutputSig;
 
-        fVisited.clear();  // Clear visited for each top-level signal evaluation per sample
+        startSample();  // Clear visited and memoized values for each sample
 
         while (!isNil(output_list)) {
             // Render each output in 'chan'
@@ -178,13 +183,120 @@ void SignalRenderer<REAL>::compute(int count, FAUSTFLOAT** inputs, FAUSTFLOAT** 
 template <class REAL>
 void SignalRenderer<REAL>::visit(Tree sig)
 {
+    // Per-sample memoization (see fSampleCache)
+    auto it = fSampleCache.find(sig);
+    if (it != fSampleCache.end()) {
+        pushRes(it->second);
+        return;
+    }
+    size_t depth = fValueStack.size();
+    int    stale = fStaleReads;
+    visitNode(sig);
+    if (fStaleReads == stale && fValueStack.size() == depth + 1) {
+        fSampleCache.emplace(sig, fValueStack.top());
+    }
+}
+
+// The foreign functions of the C math library declared by the Faust libraries, by C name. Each
+// precision has its name (ffunction(float tanhf|tanh|tanhl (float), ...)), and each name is
+// computed with that C function, in its precision, as the compiled code computes it.
+namespace {
+
+using FFunArgs = std::vector<double>;
+using FFunImpl = double (*)(const FFunArgs&);
+
+// clang-format off
+// float F(float), in the three precisions (also int F(float) : the result is converted to the
+// declared type by the caller)
+#define FFUN_REAL1(F)                                                                   \
+    {#F "f", [](const FFunArgs& a) { return double(F##f(float(a[0]))); }},              \
+    {#F,     [](const FFunArgs& a) { return double(F(a[0])); }},                        \
+    {#F "l", [](const FFunArgs& a) { return double(F##l((long double)(a[0]))); }}
+
+// float F(float, float)
+#define FFUN_REAL2(F)                                                                   \
+    {#F "f", [](const FFunArgs& a) { return double(F##f(float(a[0]), float(a[1]))); }}, \
+    {#F,     [](const FFunArgs& a) { return double(F(a[0], a[1])); }},                  \
+    {#F "l", [](const FFunArgs& a) {                                                    \
+        return double(F##l((long double)(a[0]), (long double)(a[1]))); }}
+
+// float F(float, int)
+#define FFUN_REAL_INT(F)                                                                \
+    {#F "f", [](const FFunArgs& a) { return double(F##f(float(a[0]), int(a[1]))); }},   \
+    {#F,     [](const FFunArgs& a) { return double(F(a[0], int(a[1]))); }},             \
+    {#F "l", [](const FFunArgs& a) { return double(F##l((long double)(a[0]), int(a[1]))); }}
+
+const std::map<std::string, FFunImpl>& mathFFuns()
+{
+    static const std::map<std::string, FFunImpl> table = {
+        FFUN_REAL1(acosh), FFUN_REAL1(asinh), FFUN_REAL1(atanh), FFUN_REAL1(cbrt),
+        FFUN_REAL1(cosh),  FFUN_REAL1(erfc),  FFUN_REAL1(erf),   FFUN_REAL1(lgamma),
+        FFUN_REAL1(logb),  FFUN_REAL1(sinh),  FFUN_REAL1(tanh),  FFUN_REAL1(tgamma),
+        FFUN_REAL1(ilogb),
+        FFUN_REAL2(copysign), FFUN_REAL2(hypot),
+        FFUN_REAL_INT(ldexp), FFUN_REAL_INT(scalbn),
+        // isnan and isinf are macros in C : the three names test the value in its precision
+        {"isnanf", [](const FFunArgs& a) { return double(std::isnan(float(a[0]))); }},
+        {"isnan",  [](const FFunArgs& a) { return double(std::isnan(a[0])); }},
+        {"isnanl", [](const FFunArgs& a) { return double(std::isnan((long double)(a[0]))); }},
+        {"isinff", [](const FFunArgs& a) { return double(std::isinf(float(a[0]))); }},
+        {"isinf",  [](const FFunArgs& a) { return double(std::isinf(a[0])); }},
+        {"isinfl", [](const FFunArgs& a) { return double(std::isinf((long double)(a[0]))); }},
+#ifndef _WIN32
+        // the Bessel functions of POSIX, declared with one name, computed in double
+        {"j0", [](const FFunArgs& a) { return j0(a[0]); }},
+        {"j1", [](const FFunArgs& a) { return j1(a[0]); }},
+        {"jn", [](const FFunArgs& a) { return jn(int(a[0]), a[1]); }},
+        {"y0", [](const FFunArgs& a) { return y0(a[0]); }},
+        {"y1", [](const FFunArgs& a) { return y1(a[0]); }},
+        {"yn", [](const FFunArgs& a) { return yn(int(a[0]), a[1]); }},
+#endif
+    };
+    return table;
+}
+
+#undef FFUN_REAL1
+#undef FFUN_REAL2
+#undef FFUN_REAL_INT
+// clang-format on
+
+// The value of a Node as a double, whatever its kind
+double nodeValue(const Node& n)
+{
+    switch (n.type()) {
+        case kIntNode:
+            return double(n.getInt());
+        case kInt64Node:
+            return double(n.getInt64());
+        default:
+            return n.getDouble();
+    }
+}
+
+}  // namespace
+
+bool isRenderedFFun(Tree ff)
+{
+    return mathFFuns().count(ffname(ff)) > 0;
+}
+
+double computeRenderedFFun(Tree ff, const std::vector<double>& args)
+{
+    auto it = mathFFuns().find(ffname(ff));
+    faustassert(it != mathFFuns().end());
+    return it->second(args);
+}
+
+template <class REAL>
+void SignalRenderer<REAL>::visitNode(Tree sig)
+{
     int     i_val;
     int64_t i64_val;
     double  r_val;
     Tree    size_tree, gen_tree, wi_tree, ws_tree, tbl_tree, ri_tree;
     Tree    c_tree, x_tree, y_tree, z_tree;
     Tree    label_tree, type_tree, name_tree, file_tree, sf_tree, sel;
-    Tree    rec_vars, rec_exprs;
+    Tree    rec_vars, rec_exprs, ff_tree, ff_args;
     int     opt_op;
     int     proj_idx;  // For isProj
 
@@ -195,7 +307,7 @@ void SignalRenderer<REAL>::visit(Tree sig)
     }
     */
 
-    if (xtended* xt = (xtended*)getUserData(sig)) {
+    if (xtended* xt = (xtended*)sigXtendedData(sig)) {
         vector<Node> args;
         // Interpret all arguments then call the function
         for (Tree b : sig->branches()) {
@@ -205,15 +317,23 @@ void SignalRenderer<REAL>::visit(Tree sig)
         Node res = xt->compute(args);
         //  HACK: for 'min/max' res may actually be of type kInt
         int ty = getCertifiedSigType(sig)->nature();
-        pushRes((ty == kInt) ? Node(int(res.getDouble())) : res);
+        if (ty == kInt) {
+            // an int result wraps around to 32 bits, as in the compiled code (pow(int, 2) is
+            // computed with int multiplications), instead of saturating
+            double d = res.getDouble();
+            pushRes((std::fabs(d) < 9.2e18) ? Node(int(int32_t(uint32_t(int64_t(d)))))
+                                            : Node(int(d)));
+        } else {
+            pushRes(realValue(res.getDouble()));
+        }
     } else if (isSigInt(sig, &i_val)) {
         pushRes(i_val);
     } else if (isSigInt64(sig, &i64_val)) {
         pushRes(i64_val);
     } else if (isSigReal(sig, &r_val)) {
-        pushRes(r_val);
+        pushRes(realValue(r_val));
     } else if (isSigInput(sig, &i_val)) {
-        pushRes(fInputs[i_val][fSample]);
+        pushRes(realValue(fInputs[i_val][fSample]));
     } else if (isSigOutput(sig, &i_val, x_tree)) {
         self(x_tree);  // Evaluate the expression connected to the output
     } else if (isSigDelay1(sig, x_tree)) {
@@ -262,11 +382,42 @@ void SignalRenderer<REAL>::visit(Tree sig)
 
         // Integer binop when both arguments are integer
         if (x_type->nature() == kInt && y_type->nature() == kInt) {
-            pushRes(gBinOpTable[opt_op]->compute(v1.getInt(), v2.getInt()));
+            int a = v1.getInt(), b = v2.getInt();
+            if (opt_op == kAdd || opt_op == kSub || opt_op == kMul) {
+                // int32 arithmetic wraps around, as in the compiled code (Node arithmetic
+                // would turn an overflow into a double)
+                uint32_t ua = uint32_t(a), ub = uint32_t(b);
+                uint32_t r = (opt_op == kAdd) ? ua + ub : (opt_op == kSub) ? ua - ub : ua * ub;
+                pushRes(Node(int(int32_t(r))));
+            } else {
+                pushRes(gBinOpTable[opt_op]->compute(a, b));
+            }
+        } else if (opt_op == kDiv) {
+            // the division of the run time : x / 0 is an infinity or NaN, not the refusal of
+            // the folding of constants
+            pushRes(realValue(v1.getDouble() / v2.getDouble()));
+        } else if (opt_op == kRem) {
+            pushRes(realValue(std::fmod(v1.getDouble(), v2.getDouble())));
         } else {
             // Otherwise REAL binop
-            pushRes(gBinOpTable[opt_op]->compute(v1.getDouble(), v2.getDouble()));
+            Node res = gBinOpTable[opt_op]->compute(v1.getDouble(), v2.getDouble());
+            pushRes(isInt(res) ? res : realValue(res.getDouble()));
         }
+    } else if (isSigFFun(sig, ff_tree, ff_args)) {
+        // a function of the C math library (isRenderedFFun, checked by the factory) : the
+        // arguments are converted to the declared types, as in the compiled call. The signature
+        // keeps the argument types in reverse order (see sigPromotion).
+        vector<double> args;
+        int            last = ffarity(ff_tree) - 1;
+        int            i    = 0;
+        for (Tree l = ff_args; !isNil(l); l = tl(l), i++) {
+            self(hd(l));
+            double v    = nodeValue(popRes());
+            int    type = ffargtype(ff_tree, last - i);
+            args.push_back((type == kInt) ? double(int(v)) : (type == kReal) ? double(REAL(v)) : v);
+        }
+        double res = computeRenderedFFun(ff_tree, args);
+        pushRes((ffrestype(ff_tree) == kInt) ? Node(int(res)) : realValue(res));
     } else if (isSigFConst(sig, type_tree, name_tree, file_tree)) {
         // Special case for SR constant
         if (string(tree2str(name_tree)) == "fSamplingFreq") {
@@ -311,9 +462,15 @@ void SignalRenderer<REAL>::visit(Tree sig)
         if (fVisited.find(sig) == fVisited.end()) {
             faustassert(isRec(x_tree, rec_vars, rec_exprs));
             fVisited[sig]++;
+            fInProgress.insert(sig);
+            int ownStale = fStaleBy[sig];
             // Render the actual projection
             self(nth(rec_exprs, proj_idx));
-            Node res = popRes();
+            fInProgress.erase(sig);
+            // its own stale reads are resolved now that it is computed
+            fStaleReads -= fStaleBy[sig] - ownStale;
+            fStaleBy[sig] = ownStale;
+            Node res      = popRes();
             /*
             if (global::isDebug("SIG_RENDERER")) {
                 std::cout << "Proj : " << res << "\n";
@@ -321,8 +478,14 @@ void SignalRenderer<REAL>::visit(Tree sig)
             */
             Node zero = Node(0);
             pushRes(writeReadDelay(sig, res, zero));
+            fSampleCache.emplace(sig, topRes());
 
         } else {
+            if (fInProgress.count(sig)) {
+                // read while being computed : the previous content of its delay line
+                fStaleBy[sig]++;
+                fStaleReads++;
+            }
             /*
             if (global::isDebug("SIG_RENDERER")) {
                 std::cout << "SignalRenderer : next visit of the recursive signal\n";
@@ -346,15 +509,15 @@ void SignalRenderer<REAL>::visit(Tree sig)
         Node cur = popRes();
         pushRes(static_cast<REAL>(cur.getInt()));
     } else if (isSigButton(sig, label_tree)) {
-        pushRes(fInputControls[sig].getValue());
+        pushRes(realValue(fInputControls[sig].getValue()));
     } else if (isSigCheckbox(sig, label_tree)) {
-        pushRes(fInputControls[sig].getValue());
+        pushRes(realValue(fInputControls[sig].getValue()));
     } else if (isSigVSlider(sig, label_tree, c_tree, x_tree, y_tree, z_tree)) {
-        pushRes(fInputControls[sig].getValue());
+        pushRes(realValue(fInputControls[sig].getValue()));
     } else if (isSigHSlider(sig, label_tree, c_tree, x_tree, y_tree, z_tree)) {
-        pushRes(fInputControls[sig].getValue());
+        pushRes(realValue(fInputControls[sig].getValue()));
     } else if (isSigNumEntry(sig, label_tree, c_tree, x_tree, y_tree, z_tree)) {
-        pushRes(fInputControls[sig].getValue());
+        pushRes(realValue(fInputControls[sig].getValue()));
     } else if (isSigVBargraph(sig, label_tree, x_tree, y_tree, z_tree)) {
         self(z_tree);
         Node val = topRes();
@@ -406,8 +569,22 @@ void SignalRenderer<REAL>::visit(Tree sig)
         } else {
             pushRes(Node(0));
         }
-    } else if (isSigControl(sig, x_tree, y_tree)) {  // x_tree is name, y_tree is signal
+    } else if (isSigControl(sig, x_tree, y_tree)) {  // x_tree is the signal, y_tree the condition
+        // The signal is computed only when the condition is not zero ; otherwise it keeps
+        // its previous value, as in the compiled code, which skips its computation
         self(y_tree);
+        Node cond = popRes();
+        auto it   = fControlHold.find(sig);
+        if (cond.getInt() != 0) {
+            self(x_tree);
+            if (it != fControlHold.end()) {
+                it->second = topRes();
+            } else {
+                fControlHold.emplace(sig, topRes());
+            }
+        } else {
+            pushRes((it != fControlHold.end()) ? it->second : Node(0));
+        }
     } else {
         // Default case and recursion
         SignalVisitor::visit(sig);
@@ -471,8 +648,10 @@ signal_dsp_factory* createSignalDSPFactoryFromString(const string& name_app,
             goto error;
         }
 
+        // The interpreter knows the binary operations : the nodes of the normal form (Sum,
+        // Prod, Neg, FIR, IIR, IRM, Mix, Frac, Cfrac, Tpt, Phase, Bpf) lowered to them
+        Tree res = lowerNormalForm(listConvert(signals));
         // Rewrite prefix trees
-        Tree         res = listConvert(signals);
         SignalPrefix SP;
         res = SP.mapself(res);
         typeAnnotation(res, gGlobal->gLocalCausalityCheck);

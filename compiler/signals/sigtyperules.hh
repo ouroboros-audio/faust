@@ -48,11 +48,32 @@
  * @param sig the signal term tree to annotate
  * @param causality when true check causality issues
  */
-void typeAnnotation(Tree sig, bool causality);
+void typeAnnotation(Tree sig, bool causality, bool intervals = true);
+
+/**
+ * The interval of a previously annotated signal term. After a typing without intervals,
+ * it is computed on demand, solving only the recursive groups the signal reaches ; the
+ * session that computes it lives until the next typing without intervals, or until
+ * releaseDeferredIntervals.
+ */
+itv::interval sigInterval(Tree term);
+
+/**
+ * The delay causality checks of typeAnnotation(sig, true), on the types sig already
+ * carries : for a term typed without the checks, and unchanged since.
+ */
+void typeCheckDelayCausality(Tree sig);
+
+/**
+ * The causality check of one delay x@n whose amount n has the interval i : refuses (an
+ * error) an amount that is invalid, unbounded, or not within [0, INT_MAX].
+ */
+void checkDelayCausality(Tree x, Tree n, const itv::interval& i);
+void          releaseDeferredIntervals();
 
 /**
  *  Return the type of a previously annotated signal term,
- *  fails with faustassert if the term is not typed.
+ *  fails with TLIB_ASSERT if the term is not typed.
  *  @param sig the signal we want to know the type
  */
 ::Type getCertifiedSigType(Tree term);
@@ -68,5 +89,20 @@ void typeAnnotation(Tree sig, bool causality);
  * @param sig the signal we want to know the type
  */
 void setSigType(Tree sig, ::Type);
+
+/**
+ * Sanity check used by the transformation entry points : every signal of L -- a
+ * signal or a LIST of signals -- carries a type annotation. Replaces the old idiom
+ * getCertifiedSigType(root), which relied on lists being typed (TupletType) : the
+ * facade types signals only, lists are structure.
+ */
+void certifySignalsTyped(Tree L);
+
+/**
+ * Variability of a node as the sharing analyses need it. A recursive GROUP has no
+ * type (it is solved, not typed) : its variability is the join of its definitions' --
+ * exactly what the old TupletType aggregated.
+ */
+int sigVariability(Tree sig);
 
 #endif

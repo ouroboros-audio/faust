@@ -35,6 +35,7 @@
 ***********************************************************************/
 
 #include <list>
+#include <map>
 #include <set>
 #include <string>
 
@@ -50,14 +51,16 @@ class Klass {
     // we make it global because several classes may need
     // power def but we want the code to be generated only once
     static bool fNeedPowerDef;
+    static bool fNeedApproxRoundDef;  ///< -mapp : faust_floor_approx, faust_ceil_approx
 
     Klass*      fParentKlass;  ///< Klass in which this Klass is embedded, void if toplevel Klass
     std::string fKlassName;
     std::string fSuperKlassName;
     int         fNumInputs;
     int         fNumOutputs;
-    int         fNumActives;   ///< number of active controls in the UI (sliders, buttons, etc.)
-    int         fNumPassives;  ///< number of passive widgets in the UI (bargraphs, etc.)
+    int         fNumActives;     ///< number of active controls in the UI (sliders, buttons, etc.)
+    int         fNumPassives;    ///< number of passive widgets in the UI (bargraphs, etc.)
+    int         fNumSoundfiles;  ///< number of soundfiles in the UI (also counted in fNumActives)
 
     std::set<std::string> fIncludeFileSet;
     std::set<std::string> fLibrarySet;
@@ -68,6 +71,8 @@ class Klass {
     std::list<std::string> fStaticInitCode;     ///< static init code for class constant tables
     std::list<std::string> fStaticDestroyCode;  ///< static destroy code for class constant tables
     std::list<std::string> fStaticFields;       ///< static fields after class
+    std::map<Tree, std::string> fConstantTables;  ///< rdtable -> table name, kept by the top
+                                                  ///< Klass (LES-TABLES-DU-PROGRAMME)
     std::list<std::string> fInitCode;
     std::list<std::string> fInitUICode;
     std::list<std::string> fClearCode;
@@ -96,6 +101,8 @@ class Klass {
     property<Loop*> fLoopProperty;  ///< loops used to compute some signals
 
     bool fVec;
+    bool fBlockBound = false;  ///< some emitted structure (dense delay window) is only
+                               ///< valid for count <= gVecSize : compute must chunk
 
    public:
     Klass(const std::string& name, const std::string& super, int numInputs, int numOutputs,
@@ -107,6 +114,7 @@ class Klass {
           fNumOutputs(numOutputs),
           fNumActives(0),
           fNumPassives(0),
+          fNumSoundfiles(0),
           fTopLoop(new Loop(0, "count")),
           fVec(__vec)
     {
@@ -138,7 +146,7 @@ class Klass {
     bool getLoopProperty(Tree sig, Loop*& l);  ///< Returns the loop used to compute a signal
     void listAllLoopProperties(
         Tree            sig, std::set<Loop*>&,
-        std::set<Tree>& visited);  ///< Returns all the loop used to compute a signal
+        std::set<Tree, treeorder>& visited);  ///< Returns all the loop used to compute a signal
 
     const std::string& getClassName() const
     {
@@ -154,6 +162,7 @@ class Klass {
     void addLibrary(const std::string& str) { fLibrarySet.insert(str); }
 
     void rememberNeedPowerDef() { fNeedPowerDef = true; }
+    void rememberNeedApproxRoundDef() { fNeedApproxRoundDef = true; }
 
     void collectIncludeFile(std::set<std::string>& S);
 
@@ -172,27 +181,63 @@ class Klass {
 
     void addStaticFields(const std::string& str) { fStaticFields.push_back(str); }
 
+    // The constant tables of the program, whatever the generator that reads them
+    bool getConstantTable(Tree tbl, std::string& vname)
+    {
+        auto it = fConstantTables.find(tbl);
+        if (it == fConstantTables.end()) return false;
+        vname = it->second;
+        return true;
+    }
+    void setConstantTable(Tree tbl, const std::string& vname) { fConstantTables[tbl] = vname; }
+
     void addUICode(const std::string& str) { fUICode.push_back(str); }
 
     void addUIMacro(const std::string& str) { fUIMacro.push_back(str); }
 
     void incUIActiveCount() { fNumActives++; }
     void incUIPassiveCount() { fNumPassives++; }
+    void incUISoundfileCount() { fNumSoundfiles++; }
 
     void addSharedDecl(const std::string& str) { fSharedDecl.push_back(str); }
     void addFirstPrivateDecl(const std::string& str) { fFirstPrivateDecl.push_back(str); }
 
     void addZone1(const std::string& str) { fZone1Code.push_back(str); }
+    // schedule-verified scalarization : demote a kSingleDelay [2]-vector to
+    // a plain scalar when the EMITTED order proves it legal (every delayed
+    // read precedes the write, everything unconditional). Returns true when
+    // the demotion was applied. See generateDelayLine (kSingleDelay).
+    bool scalarizeSingleDelay(const std::string& vname);
+    void sinkExpensiveCalls();
+
     void addZone2(const std::string& str) { fZone2Code.push_back(str); }
     void addZone2b(const std::string& str) { fZone2bCode.push_back(str); }
     void addZone2c(const std::string& str) { fZone2cCode.push_back(str); }
     void addZone3(const std::string& str) { fZone3Code.push_back(str); }
     void addZone3Post(const std::string& str) { fZone3Post.push_back(str); }
+
+    // declare that some emitted structure requires count <= gVecSize
+    // (the compute skeleton must then process the buffer in chunks)
+    void setBlockBound() { fBlockBound = true; }
     void addZone4(const std::string& str) { fZone4Code.push_back(str); }
 
     void addPreCode(const Statement& stmt) { fTopLoop->addPreCode(stmt); }
-    void addExecCode(const Statement& stmt) { fTopLoop->addExecCode(stmt); }
+    void addExecCode(const Statement& stmt);
     void addPostCode(const Statement& stmt) { fTopLoop->addPostCode(stmt); }
+
+    // The settled regime (-st, LE-REGIME-FIGE) : while fConeMode, the statements of the loop go to
+    // the cone, a temporary declared before the loop ; while fConeUpdateMode, to the updates of the
+    // smoothers' states, which a settled block never runs. The cone runs once before the loop (after
+    // fConeHead), the block is settled when no test (each 1 while its smoother moves) holds, and the
+    // loop is printed twice : without the cone, and with the updates and the cone at its head
+    bool                   fConeMode       = false;
+    bool                   fConeUpdateMode = false;
+    std::list<Statement>   fConeCode;
+    std::list<Statement>   fConeUpdates;
+    std::list<std::string> fConeHead;
+    std::list<std::string> fConeTests;
+    bool                   coneMentions(const std::string& vname) const;
+    void                   printSettledLoops(int n, std::ostream& fout);
 
     virtual void println(int n, std::ostream& fout);
 

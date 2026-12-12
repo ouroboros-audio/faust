@@ -50,13 +50,21 @@
 #ifndef __NODE__
 #define __NODE__
 
+#include <climits>
+#include <cstdint>
+#include <cstring>
 #include <stdint.h>
 #include <sys/types.h>
 #include <cmath>
 #include <iostream>
 
+#include <cstdint>
+#include <cstring>
+#include <sstream>
+
 #include "garbageable.hh"
 #include "symbol.hh"
+#include "tlib-error.hh"
 
 /**
  * Tags used to define the type of a Node
@@ -64,10 +72,23 @@
 enum NodeType { kIntNode, kInt64Node, kDoubleNode, kSymNode, kPointerNode };
 
 /**
+ * A real converted to an int as Faust's int() : truncated toward zero, saturated at the
+ * bounds of int32, a NaN giving 0. The plain conversion of a real out of the int32 range is
+ * undefined behaviour.
+ */
+inline int saturatedInt(double x)
+{
+    if (std::isnan(x)) return 0;
+    if (x >= 2147483647.0) return 2147483647;
+    if (x <= -2147483648.0) return -2147483647 - 1;
+    return int(x);
+}
+
+/**
  * Class Node = (type x (int + double + Sym + void*))
  */
 
-class Node : public virtual Garbageable {
+class Node : public Garbageable {
     int fType;
     union {
         int     i;
@@ -78,8 +99,27 @@ class Node : public virtual Garbageable {
     } fData;
 
    public:
+
+    /// The payload as an opaque 64-bit word, without reading an inactive union
+    /// member : memcpy is the C++17 spelling of bit_cast, and folds to a single
+    /// load at -O2. Used by the equality below.
+    std::uint64_t payload() const
+    {
+        std::uint64_t w;
+        static_assert(sizeof(w) == sizeof(fData), "the payload union must be one 64-bit word");
+        memcpy(&w, &fData, sizeof(w));
+        return w;
+    }
+
     // constructors (assume size of field f is the biggest)
-    Node() { fData.v = 0; }
+
+    ///< There is deliberately NO default constructor, for the same reason CTree has none
+    ///< (see tree.hh) : a node IS its content, so a contentless node has no meaning. The
+    ///< former default constructor zeroed fData but left fType INDETERMINATE, so comparing
+    ///< or hashing a default-built Node was undefined behaviour. Giving it a well-defined
+    ///< default instead would be worse in a different way : it would silently read as the
+    ///< valid value Node(0). Build a Node from its content, always.
+    Node() = delete;
 
     Node(int x) : fType(kIntNode)
     {
@@ -116,8 +156,19 @@ class Node : public virtual Garbageable {
     }
 
     // predicats
-    bool operator==(const Node& n) const { return fType == n.fType && fData.v == n.fData.v; }
-    bool operator!=(const Node& n) const { return fType != n.fType || fData.v != n.fData.v; }
+
+    ///< Equality compares the payload as RAW BITS (through the widest union member),
+    ///< never by value. This is not an optimization, hash-consing DEPENDS on it :
+    ///< IEEE equality is not reflexive -- a NaN is not equal to itself -- so a table
+    ///< built on '==' would never find a NaN node it had just inserted and would
+    ///< allocate new ones forever. Bitwise comparison makes node equality a genuine
+    ///< equivalence relation. The price, in the other direction : +0.0 and -0.0 have
+    ///< different bit patterns and are therefore different nodes. Both consequences
+    ///< are pinned by tests in tour-examples.cpp.
+    ///< Narrow constructors zero fData.f first so the unused bits are deterministic,
+    ///< which is what makes the whole-word comparison exact for every payload type.
+    bool operator==(const Node& n) const { return fType == n.fType && payload() == n.payload(); }
+    bool operator!=(const Node& n) const { return fType != n.fType || payload() != n.payload(); }
 
     // accessors
     int type() const { return fType; }
@@ -131,7 +182,7 @@ class Node : public virtual Garbageable {
     // conversions and promotion for numbers
     operator int() const
     {
-        return (fType == kIntNode) ? fData.i : (fType == kDoubleNode) ? int(fData.f) : 0;
+        return (fType == kIntNode) ? fData.i : (fType == kDoubleNode) ? saturatedInt(fData.f) : 0;
     }
     operator double() const
     {
@@ -279,21 +330,31 @@ inline bool isPointer(const Node& n, void** x)
 // Mathematical operations on nodes
 //-------------------------------------------------------------------------
 
-// arithmetic operations
+// arithmetic operations : on two int32 constants, the arithmetic of the generated code, the
+// sum, difference and product wrapping modulo 2^32, computed without undefined behavior
+
+/// v modulo 2^32, as an int32
+inline int wrapInt32(std::int64_t v)
+{
+    return int(std::uint32_t(std::uint64_t(v)));
+}
 
 inline const Node addNode(const Node& x, const Node& y)
 {
-    return (isDouble(x) || isDouble(y)) ? Node(double(x) + double(y)) : Node(int(x) + int(y));
+    return (isDouble(x) || isDouble(y)) ? Node(double(x) + double(y))
+                                        : Node(wrapInt32(std::int64_t(int(x)) + int(y)));
 }
 
 inline const Node subNode(const Node& x, const Node& y)
 {
-    return (isDouble(x) || isDouble(y)) ? Node(double(x) - double(y)) : Node(int(x) - int(y));
+    return (isDouble(x) || isDouble(y)) ? Node(double(x) - double(y))
+                                        : Node(wrapInt32(std::int64_t(int(x)) - int(y)));
 }
 
 inline const Node mulNode(const Node& x, const Node& y)
 {
-    return (isDouble(x) || isDouble(y)) ? Node(double(x) * double(y)) : Node(int(x) * int(y));
+    return (isDouble(x) || isDouble(y)) ? Node(double(x) * double(y))
+                                        : Node(wrapInt32(std::int64_t(int(x)) * int(y)));
 }
 
 inline const Node divExtendedNode(const Node& x, const Node& y)
@@ -301,15 +362,17 @@ inline const Node divExtendedNode(const Node& x, const Node& y)
     if (isZero(y)) {
         std::stringstream error;
         error << "ERROR : division by 0 in " << x << " / " << y << std::endl;
-        throw faustexception(error.str());
+        tlib::error(error.str());
     } else if (isDouble(x) || isDouble(y)) {
         return Node(double(x) / double(y));
     } else {
-        int    xi     = int(x);
-        int    yi     = int(y);
-        int    intDiv = xi / yi;
-        double dblDiv = double(xi) / double(yi);
-        return (double(intDiv) == dblDiv) ? Node(intDiv) : Node(dblDiv);
+        // the exact quotient : an int when it is one, in the int32 range (INT_MIN / -1 is not)
+        std::int64_t xi     = int(x);
+        std::int64_t yi     = int(y);
+        std::int64_t intDiv = xi / yi;
+        double       dblDiv = double(xi) / double(yi);
+        return (double(intDiv) == dblDiv && intDiv >= INT_MIN && intDiv <= INT_MAX) ? Node(int(intDiv))
+                                                                                   : Node(dblDiv);
     }
 }
 
@@ -318,9 +381,9 @@ inline const Node remNode(const Node& x, const Node& y)
     if (isZero(y)) {
         std::stringstream error;
         error << "ERROR : % by 0 in " << x << " % " << y << std::endl;
-        throw faustexception(error.str());
+        tlib::error(error.str());
     } else if (isInt(x) && isInt(y)) {
-        return Node(int(x) % int(y));
+        return Node(int(std::int64_t(int(x)) % int(y)));  // INT_MIN % -1 is 0
     } else {
         return Node(std::fmod(double(x), double(y)));
     }
@@ -338,21 +401,25 @@ inline const Node inverseNode(const Node& x)
     return divExtendedNode(1.0, x);
 }
 
-// bit shifting operations
+// bit shifting operations : the count is taken modulo 32 (as the wasm, JavaScript and x86
+// shifts do), the bits shifted on unsigned values ; the logical right shift brings zeros in,
+// the arithmetic one copies the sign
 
 inline const Node lshNode(const Node& x, const Node& y)
 {
-    return Node(int(x) << int(y));
+    return Node(int(std::uint32_t(int(x)) << (unsigned(int(y)) & 31)));
 }
 
 inline const Node arshNode(const Node& x, const Node& y)
 {
-    return Node(int(x) >> int(y));
+    const int      v = int(x);
+    const unsigned n = unsigned(int(y)) & 31;
+    return Node(v < 0 ? int(~(~std::uint32_t(v) >> n)) : int(std::uint32_t(v) >> n));
 }
 
 inline const Node lrshNode(const Node& x, const Node& y)
 {
-    return Node(int(x) >> int(y));
+    return Node(int(std::uint32_t(int(x)) >> (unsigned(int(y)) & 31)));
 }
 
 // boolean operations on bits

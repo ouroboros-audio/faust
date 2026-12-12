@@ -32,6 +32,7 @@ echoHelp()
     option -jsynth "to use JUCE polyphonic Synthesizer instead of Faust polyphonic code"
     option -llvm "to use the LLVM compilation chain (OSX and Linux for now)"
     option -magic "to generate a project using the PluginGuiMagic GUI builder"
+    option "-presets <file.json>" "to expose the presets of a JSON file { \"name\": { \"control\": value, ... }, ... } as host programs (plugins only)"
     option "Faust options"
     exit
 }
@@ -64,6 +65,7 @@ JUCE_MODULES_DIR="\.\.\/\.\.\/modules"  # By default, the generated folder is su
 PLUGIN_FORMATS="buildAU,buildAUv3,buildVST3,buildStandalone"  # can append "buildVST"
 PLUGIN_CHARACTERISTICS=""
 DISPLAY_SPLASH_SCREEN="1"
+PRESETS=""  # JSON file of presets, exposed as host programs
 
 while [ $1 ]
 do
@@ -112,6 +114,10 @@ do
         DEF+="PLUGIN_MAGIC "
     elif [ $p = "-soundfile" ]; then
         DEF+="SOUNDFILE "
+    elif [ $p = "-presets" ]; then
+        shift
+        PRESETS=$1
+        DEF+="FAUST_PRESETS "
     elif [ ${p:0:1} = "-" ]; then
         if [ $p = "-double" ]; then
             FAUSTFLOAT="double"
@@ -146,6 +152,16 @@ fi
 if [ $STANDALONE = "1" ] && [ $JUCE_POLY = "1" ]; then
     echo "Cannot use -standalone with -jsynth"
     exit
+fi
+
+if [ -n "$PRESETS" ] && [ $STANDALONE = "1" ]; then
+    echo "Cannot use -presets with -standalone"
+    exit 1
+fi
+
+if [ -n "$PRESETS" ] && [ ! -f "$PRESETS" ]; then
+    echo "ERROR : presets file '$PRESETS' not found" >&2
+    exit 1
 fi
 
 if [ $POLY = "POLY2" ] && [ $JUCE_POLY = "1" ]; then
@@ -189,6 +205,16 @@ for p in $FILES; do
     dspName="${f%.dsp}"
     SUB_TYPE=$(shasum $p)
     SUB_TYPE=${SUB_TYPE:0:4}
+
+    # The project folder is rebuilt from scratch. Only replace a previous export (a
+    # folder with its .jucer project or generated source): a file or another folder
+    # named like the DSP (e.g. a compiled binary) is kept
+    if [ -e "$SRCDIR/$dspName" ]; then
+        if [ ! -d "$SRCDIR/$dspName" ] || { [ ! -f "$SRCDIR/$dspName/$dspName.jucer" ] && [ ! -f "$SRCDIR/$dspName/FaustPluginProcessor.cpp" ] && [ ! -f "$SRCDIR/$dspName/FaustAudioApplication.cpp" ]; }; then
+            echo "ERROR : '$SRCDIR/$dspName' exists and is not a previous faust2juce export, move or rename it first" >&2
+            exit 1
+        fi
+    fi
     rm -rf "$SRCDIR/$dspName"
 
     if [ $STANDALONE = "0" ]; then
@@ -237,6 +263,30 @@ for p in $FILES; do
         cp "$SRCDIR/$dspName/$dspName-temp10.jucer" "$SRCDIR/$dspName/$dspName.jucer"
     fi
 
+    # CMake project (CMakeLists.txt and JuceLibraryCode/JuceHeader.h), an alternative
+    # to the .jucer one, written for plugins compiled without LLVM
+    if [ $STANDALONE = "0" ] && [ $IS_LLVM = "0" ]; then
+        # buildAU,buildVST3... -> AU VST3... (longer names replaced first)
+        CMAKE_FORMATS=$(echo "$PLUGIN_FORMATS" | sed -e 's/buildAUv3/AUv3/' -e 's/buildAU/AU/' -e 's/buildVST3/VST3/' \
+            -e 's/buildVST/VST/' -e 's/buildStandalone/Standalone/' -e 's/,/ /g')
+        [ $IS_SYNTH = "1" ] && CMAKE_IS_SYNTH="TRUE" || CMAKE_IS_SYNTH="FALSE"
+        [ $IS_MIDI = "1" ] && CMAKE_IS_MIDI="TRUE" || CMAKE_IS_MIDI="FALSE"
+        if [ $BUILD_VST2 = "1" ]; then
+            CMAKE_VST2_SDK="juce_set_vst2_sdk_path(\"$VST2_SDK\")"
+        else
+            CMAKE_VST2_SDK="# Building a VST2 plugin needs faust2juce -vst2sdkdir <folder>"
+        fi
+        sed -e "s|APPL_NAME|$dspName|g" -e "s|SUB_TYPE|$SUB_TYPE|g" -e "s|CMAKE_DEFINITIONS|$DEF|g" \
+            -e "s|CMAKE_FORMATS|$CMAKE_FORMATS|g" -e "s|CMAKE_IS_SYNTH|$CMAKE_IS_SYNTH|g" \
+            -e "s|CMAKE_IS_MIDI|$CMAKE_IS_MIDI|g" -e "s|CMAKE_VST2_SDK|$CMAKE_VST2_SDK|g" \
+            -e "s|CMAKE_FAUST_INCLUDE|$FAUSTINC|g" -e "s|FAUST_FLOAT|$FAUSTFLOAT|g" \
+            -e "s|DISPLAY_SPLASH_SCREEN_DEFAULT|$DISPLAY_SPLASH_SCREEN|g" \
+            "$SRCDIR/$dspName/CMakeLists.txt" > "$SRCDIR/$dspName/CMakeLists-temp.txt"
+        mv "$SRCDIR/$dspName/CMakeLists-temp.txt" "$SRCDIR/$dspName/CMakeLists.txt"
+    else
+        rm -rf "$SRCDIR/$dspName/CMakeLists.txt" "$SRCDIR/$dspName/JuceLibraryCode"
+    fi
+
     # standalone or plugin mode
     if [ $STANDALONE = "0" ]; then
         rm "$SRCDIR/$dspName/plugin-llvm.jucer" "$SRCDIR/$dspName/plugin.jucer"
@@ -268,14 +318,23 @@ for p in $FILES; do
         fi
     fi
 
+    # Presets embedded as a raw string, parsed by the processor (see FAUST_PRESETS in juce-plugin.cpp)
+    if [ -n "$PRESETS" ]; then
+        {
+            echo "// Written by faust2juce -presets from $(basename "$PRESETS"): exposed as host programs"
+            echo 'static const char* gFaustPresets = R"faustpresets('
+            cat "$PRESETS"
+            echo ')faustpresets";'
+        } > "$SRCDIR/$dspName/FaustPresets.h"
+    fi
+
     if [ $POLY = "POLY2" ]; then
         if [ $EFFECT = "auto" ]; then
             cat > "$SRCDIR/$dspName/effect.dsp" << EndOfCode
-            adapt(1,1) = _;
-            adapt(2,2) = _,_;
-            adapt(1,2) = _ <: _,_;
-            adapt(2,1) = _,_ :> _;
-            adaptor(F,G) = adapt(outputs(F),inputs(G));
+            bus(n) = par(i,n,_);
+            adapt(1,n,m) = bus(n) <: bus(m);
+            adapt(0,n,m) = bus(n) :> bus(m);
+            adaptor(F,G) = adapt(outputs(F) <= inputs(G), outputs(F), inputs(G));
             process = adaptor(library("$SRCDIR/$f").process, library("$SRCDIR/$f").effect) : library("$SRCDIR/$f").effect;
 EndOfCode
             faust -scn base_dsp -i -cn effect -a minimal-effect.cpp "$SRCDIR/$dspName/effect.dsp" -o "$SRCDIR/$dspName/effect.h" || exit

@@ -1,4 +1,4 @@
-/* Copyright 2023 Yann ORLAREY
+/* Copyright 2020-2026 Yann Orlarey, Agathe Herrou, Stéphane Letz
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -19,17 +19,21 @@
 #include "check.hh"
 #include "interval_algebra.hh"
 #include "interval_def.hh"
+#include "directed_rounding.hh"
 
 namespace itv {
 //------------------------------------------------------------------------------------------
 // Interval Acos
 // interval Acos(const interval& x);
-// void testAcos();
 
 static const interval AcosDomain(-1, 1, 0);  // this interval needs 0 digits of precision
 
-interval interval_algebra::Acos(const interval& x)
+// Numeric kernel: numeric acos image on its valid domain. In float/double,
+// the native kernel encloses endpoints and extrema; quad/fixed retain
+// their historical rule. LSB is an estimate; Validity is attached by the public transfer.
+interval interval_algebra::numericAcosBounds(const interval& x) const
 {
+    if (detail::usesNativeBounds()) return detail::doubleUnaryBounds(detail::UnaryOp::Acos, x);
     interval i = intersection(AcosDomain, x);  // TODO: warn about interval violations
     if (i.isEmpty()) {
         return empty();
@@ -50,22 +54,5 @@ interval interval_algebra::Acos(const interval& x)
     }
 
     return {std::acos(i.hi()), std::acos(i.lo()), precision};
-}
-
-void interval_algebra::testAcos()
-{
-    analyzeUnaryMethod(10, 1000, "acos", interval(-1, 1, -1), std::acos, &interval_algebra::Acos);
-    analyzeUnaryMethod(10, 1000, "acos", interval(-1, 1, -5), std::acos, &interval_algebra::Acos);
-    analyzeUnaryMethod(10, 1000, "acos", interval(-1, 1, -10), std::acos, &interval_algebra::Acos);
-    analyzeUnaryMethod(10, 1000, "acos", interval(-1, 1, -15), std::acos, &interval_algebra::Acos);
-    analyzeUnaryMethod(10, 1000, "acos", interval(-1, 1, -20), std::acos, &interval_algebra::Acos);
-
-    // very fine input precision
-    /* analyzeUnaryMethod(10, 1000, "acos", interval(-1, 1, -100), acos, &interval_algebra::Acos);
-    analyzeUnaryMethod(10, 1000, "acos", interval(-1, -0.85, -100), acos, &interval_algebra::Acos);
-    analyzeUnaryMethod(10, 1000, "acos", interval(0.85, 1, -100), acos, &interval_algebra::Acos);
-
-    // out of bounds input interval
-    analyzeUnaryMethod(10, 1000, "acos", interval(-2, 2, -20), acos, &interval_algebra::Acos);*/
 }
 }  // namespace itv

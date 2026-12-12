@@ -1,4 +1,4 @@
-/* Copyright 2023 Yann ORLAREY
+/* Copyright 2020-2026 Yann Orlarey, Agathe Herrou, Stéphane Letz
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -15,13 +15,14 @@
 #include "check.hh"
 #include "interval_algebra.hh"
 #include "interval_def.hh"
+#include "directed_rounding.hh"
 
 namespace itv {
 //------------------------------------------------------------------------------------------
 // Interval IntNum
 
-interval interval_algebra::HSlider(const interval& name, const interval& init, const interval& lo,
-                                   const interval& hi, const interval& step)
+interval interval_algebra::numericHSlider(const interval& name, const interval& init, const interval& lo,
+                                   const interval& hi, const interval& step) const
 {
     if (init.isEmpty() || lo.isEmpty() || hi.isEmpty() || step.isEmpty()) {
         return empty();
@@ -31,11 +32,12 @@ interval interval_algebra::HSlider(const interval& name, const interval& init, c
     // integer the precision needed to represent such elements is the minimum between
     int lsb =
         std::min(step.lsb(), lo.lsb());  // the precision of the lower bound and that of the step
-    if (step.lo() > 0) {                 // if we don't have negative or zero steps
+    if (step.lo() > 0 && std::isfinite(step.lo())) {                 // if we don't have negative or zero steps
         // and that associated to the smallest value the step can take
         lsb = std::min(lsb, (int)std::log2(step.lo()));
     }
 
-    return {lo.lo(), hi.hi(), lsb};
+    // UI zones carry float values even when their declared step is integral.
+    return {lo.lo(), hi.hi(), detail::floatingLSB(lsb)};
 }
 }  // namespace itv

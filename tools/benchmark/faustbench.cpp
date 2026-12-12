@@ -3,16 +3,16 @@
  Copyright (C) 2017-2025 GRAME, Centre National de Creation Musicale
  ---------------------------------------------------------------------
  This Architecture section is free software; you can redistribute it
- and/or modify it under the terms of the GNU General Public License
- as published by the Free Software Foundation; either version 3 of
+ and/or modify it under the terms of the GNU Lesser General Public License
+ as published by the Free Software Foundation; either version 2.1 of
  the License, or (at your option) any later version.
  
  This program is distributed in the hope that it will be useful,
  but WITHOUT ANY WARRANTY; without even the implied warranty of
  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- GNU General Public License for more details.
+ GNU Lesser General Public License for more details.
  
- You should have received a copy of the GNU General Public License
+ You should have received a copy of the GNU Lesser General Public License
  along with this program; If not, see <http://www.gnu.org/licenses/>.
  
  EXCEPTION : As a special exception, you may create a larger work
@@ -190,7 +190,7 @@ static tuple<double, double, double> bench(dsp* dsp, int dsp_size, const string&
     for (int i = 0; i < run; i++) {
         mes.measure();
         std::pair<double, double> res = mes.getStats();
-        if (is_trace) cout << name << " : " << res.first << " MBytes/sec, SD : " << res.second << "% (DSP CPU : " << (mes.getCPULoad() * 100) << "% at 44100 Hz)" << endl;
+        if (is_trace) cout << name << " : " << res.first << " Mframes/sec, SD : " << res.second << "% (DSP CPU : " << (mes.getCPULoad() * 100) << "% at 44100 Hz)" << endl;
         FAUSTBENCH_LOG<REAL>(res.first);
         if (res.first > best_res.first) {
             best_res = res;
@@ -525,14 +525,14 @@ extern "C" int bench_all(const char* name, int run, int buffer_size, bool is_tra
     
     if (is_trace) {
         tuple<double, double, double> res = measures1[measures1.size()-1];
-        cout << "Best value is : " << get<0>(res) << " MBytes/sec, SD : " << get<1>(res) << "% (DSP CPU : " << (get<2>(res) * 100) << " at 44100 Hz) with " << options[pos] << endl;
+        cout << "Best value is : " << get<0>(res) << " Mframes/sec, SD : " << get<1>(res) << "% (DSP CPU : " << (get<2>(res) * 100) << " at 44100 Hz) with " << options[pos] << endl;
     } else {
         cout << options[pos] << endl;
     }
     return 1;
 }
 
-#ifndef TARGET_OS_IPHONE
+#if !defined(TARGET_OS_IPHONE) || !TARGET_OS_IPHONE
 
 int main(int argc, char* argv[])
 {
@@ -551,7 +551,7 @@ int main(int argc, char* argv[])
     int us = lopt(argv, "-us", 0);
     int filter = lopt(argv, "-filter", 0);
    
-    defaultsound = new Soundfile(MAX_CHAN, 1024, MAX_CHAN, 1, (sizeof(FAUSTFLOAT) == 8));
+    defaultsound = new Soundfile(1, 1024, 1, (sizeof(FAUSTFLOAT) == 8));
     int res = bench_all(argv[0], run, buffer_size, is_trace, is_control, ds, us, filter);
     delete defaultsound;
     return res;

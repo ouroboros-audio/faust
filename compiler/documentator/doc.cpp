@@ -320,8 +320,8 @@ static void printDocMetadata(const Tree expr, ostream& docout)
 {
     if (gGlobal->gMetaDataSet.count(expr)) {
         string    sep  = "";
-        set<Tree> mset = gGlobal->gMetaDataSet[expr];
-        for (set<Tree>::iterator j = mset.begin(); j != mset.end(); j++) {
+        set<Tree, treeorder> mset = gGlobal->gMetaDataSet[expr];
+        for (set<Tree, treeorder>::iterator j = mset.begin(); j != mset.end(); j++) {
             docout << sep << unquote(tree2str(*j));
             sep = ", ";
         }
@@ -556,7 +556,7 @@ static void prepareDocEqns(const vector<Tree>& docBoxes, vector<Lateq*>& docComp
  */
 static void collectDocEqns(const vector<Tree>& docBoxes, vector<Tree>& eqBoxes)
 {
-    int nbdoceqn = 0;
+    [[maybe_unused]] int nbdoceqn = 0;  // read by the trace below
 
     for (vector<Tree>::const_iterator doc = docBoxes.begin(); doc < docBoxes.end(); doc++) {
         Tree L = reverse(*doc);
@@ -866,15 +866,17 @@ static void printDocDgm(const Tree expr, const char* svgTopDir, ostream& docout,
     drawSchema(docdgm, thisdgmdir.c_str(), "svg");
 
     /** 3. Print LaTeX figure code. */
+    // drawSchema writes the root of each drawing to kSchemaRootName, whatever
+    // its definition (the file faust2mathdoc converts to PDF)
     char         temp[1024];
-    const string dgmfilename = legalFileName(docdgm, 1024, temp);
+    const string dgmname = legalFileName(docdgm, 1024, temp);
     // docout << "figure \\ref{figure" << i << "}";
     docout << "\\begin{figure}[ht!]" << endl;
     docout << "\t\\centering" << endl;
     docout << "\t\\includegraphics[width=\\textwidth]{" << subst("../svg/svg-$0/", dgmid)
-           << dgmfilename << "}" << endl;
-    docout << "\t\\caption{" << gGlobal->gDocMathStringMap["dgmcaption"] << " \\texttt{"
-           << dgmfilename << "}}" << endl;
+           << kSchemaRootName << "}" << endl;
+    docout << "\t\\caption{" << gGlobal->gDocMathStringMap["dgmcaption"] << " \\texttt{" << dgmname
+           << "}}" << endl;
     docout << "\t\\label{figure" << i << "}" << endl;
     docout << "\\end{figure}" << endl << endl;
 
@@ -1013,8 +1015,10 @@ static char* legalFileName(const Tree t, int n, char* dst)
     }
     dst[i] = 0;
     if (strcmp(dst, "process") != 0) {
-        // if it is not process add the hex address to make the name unique
-        snprintf(&dst[i], n - i, "-%p", (void*)t);
+        // if it is not process, add the node's serial number, as drawSchema
+        // does in the names of the files of the inner diagrams
+        // (drawschema.cpp) : this name is the caption of the figure
+        snprintf(&dst[i], n - i, "-%zu", (size_t)t->serial());
     }
     return dst;
 }

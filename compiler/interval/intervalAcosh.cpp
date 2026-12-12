@@ -1,4 +1,4 @@
-/* Copyright 2023 Yann ORLAREY
+/* Copyright 2020-2026 Yann Orlarey, Agathe Herrou, Stéphane Letz
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -19,17 +19,21 @@
 #include "check.hh"
 #include "interval_algebra.hh"
 #include "interval_def.hh"
+#include "directed_rounding.hh"
 
 namespace itv {
 //------------------------------------------------------------------------------------------
 // Interval Acosh
 // interval Acosh(const interval& x);
-// void testAcosh();
 
 static const interval domain(1, HUGE_VAL);
 
-interval interval_algebra::Acosh(const interval& x)
+// Numeric kernel: numeric acosh image on its valid domain. In float/double,
+// the native kernel encloses endpoints and extrema; quad/fixed retain
+// their historical rule. LSB is an estimate; Validity is attached by the public transfer.
+interval interval_algebra::numericAcoshBounds(const interval& x) const
 {
+    if (detail::usesNativeBounds()) return detail::doubleUnaryBounds(detail::UnaryOp::Acosh, x);
     interval i = intersection(domain, x);
     if (i.isEmpty()) {
         return empty();
@@ -44,25 +48,5 @@ interval interval_algebra::Acosh(const interval& x)
     }
 
     return {std::acosh(i.lo()), std::acosh(i.hi()), precision};
-}
-
-void interval_algebra::testAcosh()
-{
-    analyzeUnaryMethod(10, 1000, "acosh", interval(950, 1000, 0), std::acosh,
-                       &interval_algebra::Acosh);
-    analyzeUnaryMethod(10, 1000, "acosh", interval(950, 1000, -5), std::acosh,
-                       &interval_algebra::Acosh);
-    analyzeUnaryMethod(10, 1000, "acosh", interval(950, 1000, -10), std::acosh,
-                       &interval_algebra::Acosh);
-    analyzeUnaryMethod(10, 1000, "acosh", interval(950, 1000, -15), std::acosh,
-                       &interval_algebra::Acosh);
-    analyzeUnaryMethod(10, 1000, "acosh", interval(950, 1000, -20), std::acosh,
-                       &interval_algebra::Acosh);
-
-    /* analyzeUnaryMethod(10, 1000, "acosh", interval(0, 10, 0), acosh, &interval_algebra::Acosh);
-    analyzeUnaryMethod(10, 1000, "acosh", interval(0, 10, -5), acosh, &interval_algebra::Acosh);
-    analyzeUnaryMethod(10, 1000, "acosh", interval(0, 10, -10), acosh, &interval_algebra::Acosh);
-    analyzeUnaryMethod(10, 1000, "acosh", interval(0, 10, -15), acosh, &interval_algebra::Acosh);
-    analyzeUnaryMethod(10, 1000, "acosh", interval(0, 10, -20), acosh, &interval_algebra::Acosh);*/
 }
 }  // namespace itv

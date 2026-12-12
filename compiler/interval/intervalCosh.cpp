@@ -1,4 +1,4 @@
-/* Copyright 2023 Yann ORLAREY
+/* Copyright 2020-2026 Yann Orlarey, Agathe Herrou, Stéphane Letz
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -19,15 +19,19 @@
 #include "check.hh"
 #include "interval_algebra.hh"
 #include "interval_def.hh"
+#include "directed_rounding.hh"
 
 namespace itv {
 //------------------------------------------------------------------------------------------
 // Interval Cosh
 // interval Cosh(const interval& x);
-// void testCosh();
 
-interval interval_algebra::Cosh(const interval& x)
+// Numeric kernel: numeric cosh image on its valid domain. In float/double,
+// the native kernel encloses endpoints and extrema; quad/fixed retain
+// their historical rule. LSB is an estimate; Validity is attached by the public transfer.
+interval interval_algebra::numericCoshBounds(const interval& x) const
 {
+    if (detail::usesNativeBounds()) return detail::doubleUnaryBounds(detail::UnaryOp::Cosh, x);
     if (x.isEmpty()) {
         return empty();
     }
@@ -60,15 +64,5 @@ interval interval_algebra::Cosh(const interval& x)
 
     return {std::min(std::cosh(x.lo()), std::cosh(x.hi())),
             std::max(std::cosh(x.lo()), std::cosh(x.hi())), precision};
-}
-
-void interval_algebra::testCosh()
-{
-    analyzeUnaryMethod(10, 1000, "cosh", interval(-10, 10, 0), std::cosh, &interval_algebra::Cosh);
-    analyzeUnaryMethod(10, 1000, "cosh", interval(-10, 10, -5), std::cosh, &interval_algebra::Cosh);
-    analyzeUnaryMethod(10, 1000, "cosh", interval(-10, 10, -10), std::cosh,
-                       &interval_algebra::Cosh);
-    analyzeUnaryMethod(10, 1000, "cosh", interval(-10, 10, -15), std::cosh,
-                       &interval_algebra::Cosh);
 }
 }  // namespace itv

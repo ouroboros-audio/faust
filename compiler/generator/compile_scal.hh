@@ -24,13 +24,20 @@
 
 #define _DNF_ 1
 
+#include <functional>
 #include <map>
+#include <unordered_set>
 #include <utility>
 
+#include "DirectedGraph.hh"
+#include "definitionIndex.hh"
+#include "families.hh"
+#include "sumLayout.hh"
 #include "compile.hh"
 #include "dcond.hh"
 #include "occurrences.hh"
 #include "property.hh"
+#include "selectGuards.hh"
 #include "sigtyperules.hh"
 
 ////////////////////////////////////////////////////////////////////////
@@ -39,7 +46,11 @@
  */
 ///////////////////////////////////////////////////////////////////////
 
+class xtendedCodegen;
+
 class ScalarCompiler : public Compiler {
+    friend class LoopSplitEmitter;  // -ls experimental loop-split emission
+
    protected:
     property<std::string> fCompileProperty;
     property<std::string> fSoundfileVariableProperty;  // variable associated to a soundfile
@@ -49,15 +60,152 @@ class ScalarCompiler : public Compiler {
     property<std::pair<std::string, std::string> >
         fInstanceInitProperty;  // property added to solve 20101208 kjetil bug
 
-    std::map<Tree, Tree>
+    std::map<Tree, Tree, treeorder>
         fConditionProperty;  // used with the new X,Y:enable --> sigControl(X*Y,Y>0) primitive
+
+    // the temporaries read in one branch of a select2 with a slow selector (selectGuards.hh)
+    std::unordered_map<Tree, SelectGuard> fSelectGuards;
 
     static std::map<std::string, int>  fIDCounters;
     Tree                               fSharingKey;
+    std::vector<std::string> fSingleDelayScalarCandidates;  // [2]-vectors, schedule-verified demotion
+    // A-priori mono election, stage 3 (readers first). The soft-edge block
+    // records its promise per writer x of a delayed read : kept = every edge
+    // x -> reader was added ; sacrificed = at least one was dropped to break
+    // a preference cycle. The schedule positions are the FACT the election
+    // asserts against (promise to elect, fact to witness).
+    std::set<Tree>                 fRFKeptWriters;
+    std::set<Tree>                 fRFSacrificedWriters;
+    // Writers actually elected at stage 3. The election is granted ONLY
+    // when the schedule places the LAST consumer of the old-value read
+    // before the write (an inlined read is emitted at its consumer's
+    // slot) ; otherwise the type falls back to kSingleDelay, whose
+    // [2]-vector is order-robust by distinct cells. A forced capture at
+    // the read's slot was tried instead and measurably costs (brassMIDI
+    // +30%, flute +14% : it hoists a live range across the whole body).
+    std::set<Tree>                 fRFStage3Elected;
+    std::unordered_map<Tree, int>  fConsumerMaxPos;  // delayed-read node -> last consumer slot
+    std::unordered_map<Tree, int>  fSchedPos;
     OccMarkup*                         fOccMarkup;
     int                                fMaxIota;
     std::map<std::string, std::string> fIotaCache;
-    std::map<Tree, int>                fScheduleOrder;
+    // The display frontier (spec SIGNAUX-ATTACHES) : bargraph stores and
+    // their stateless tails evaluate ONCE PER BLOCK. fDisplayList holds
+    // the harvested bargraph nodes (D) ; fDisplayStateful their stateful
+    // sub-signals (S, compiled at audio rate as extra roots) ; capture
+    // points map to end-of-loop capture variables read by the block-rate
+    // tail.
+    Tree                                   fDisplayList = nullptr;
+    std::set<Tree>                         fDisplayPreserved;  // widgets of harvested cones
+    std::vector<Tree>                      fDisplayStateful;
+    std::vector<Tree>                      fDisplayCapturePoints;
+    std::map<Tree, std::string, treeorder> fDisplayCaptures;
+    // the control context (spec LE-CONTEXTE-DES-OCCURRENCES) : the nodes of
+    // control usage rate and their control occurrences, compiled once per
+    // block (Zone4) by the same generator, with a memo of their own
+    std::map<Tree, int, treeorder>         fDisplayUses;
+    std::map<Tree, std::string, treeorder> fControlCode;
+    bool                                   fControlContext = false;
+    Tree        harvestDisplay(Tree L);
+    Tree        programRoots(Tree L2);
+    Tree        rewriteProgram(Tree L2, const std::function<Tree(Tree)>& rewrite);
+    void        computeDisplayFrontier(Tree L2);
+    std::string controlCS(Tree sig);
+    void        emitDisplayList();
+    void        emitDisplayWidgets();
+    // iota caches hoisted to the head of the loop body (ring-preload) :
+    // only an index whose delay amount is sub-sample-rate may hoist, and
+    // only a ring access through a hoisted index may preload
+    std::set<std::string> fIotaHeadNames;
+    // adjacent-pair collapse (spec PAIRE-ADJACENTE) : a ring read at d,
+    // when the same ring is also read at d-1, carries the previous
+    // iteration's d-1 value in a scalar instead of loading -- the same
+    // cell, the same bits (the damp+tap pattern of every damped comb).
+    struct AdjHigh {
+        Tree        exp;   // the delayed writer
+        int         d;     // the collapsed delay
+        std::string name;  // the carried scalar
+    };
+    struct AdjLow {
+        Tree        exp;
+        int         d;
+        std::string var;  // cached variable of the real read at d
+    };
+    // spec LE-SELECTN : side table, no tree surgery -- a certified root
+    // keeps its select2 spelling (every downstream walker intact) ; only
+    // conditionAnnotation (saturating atoms) and compileSignal (multiplex
+    // emission) consult the table. The spine below a root is never
+    // compiled from it (dead), unless shared externally (normal path).
+    struct SelectNLeaf {
+        Tree branch;              // leaf signal for this entry
+        std::vector<Tree> atoms;  // dispatch condition, a CONJUNCTION of atoms :
+                                  // V1 saturating entries carry one (sel<=0 / sel==k /
+                                  // sel>=N-1) ; the V1.2 eq-chain default carries the
+                                  // negations (sel!=k0, sel!=k1, ...)
+    };
+    struct SelectNInfo {
+        Tree                     selEff;  // effective INTEGER selector (cast built in real mode)
+        std::vector<SelectNLeaf> leaves;  // index order 0..N-1, repeated leaves allowed
+    };
+    std::map<Tree, SelectNInfo> fSelectNInfo;
+    void                        computeSelectNInfo(Tree L);
+    std::string                 generateSelectN(Tree sig, const SelectNInfo& info);
+
+    bool fHasEnableControl  = false;  // program uses enable/control : the dup
+                                      // inline cache stays off (dying
+                                      // primitives, dcond interactions not
+                                      // worth debugging -- ondemand replaces)
+    bool fMainCompilePhase = false;  // true after prepare : the lazy inline
+                                     // duplication must never register strings
+                                     // built during prepare's condition-atom
+                                     // compilation (names not yet final)
+    std::map<Tree, std::set<int>, treeorder> fAdjDelaySets;
+    std::vector<AdjHigh>                     fAdjHighs;
+    std::vector<AdjLow>                      fAdjLows;
+    void censusAdjacentReads(Tree L);
+    void emitAdjacentUpdates();
+    // a projection defined by w@k and read only at constant delays d >= 1 reads w@(k + d) in
+    // the ring of w, without a line of its own ; censusAdjacentReads records the projections
+    // read any other way (at delay 0, by a variable or conditional delay, by a FIR or an IIR)
+    std::set<Tree, treeorder> fProjOtherReads;
+    void                      censusProjectionReads(Tree Lx);
+    bool                      foldedProjection(Tree P, Tree& w, int& k);
+    // the settled regime (-st, LE-REGIME-FIGE) : the nodes of the cone are compiled with the cone
+    // mode of the class (Klass::addExecCode), the updates of their smoothers apart
+    bool                           fSettled = false;
+    std::unordered_map<Tree, bool> fConeMemo;
+    bool                           inCone(Tree sig);
+    std::map<Tree, int, treeorder>                fScheduleOrder;
+
+    // -fam (LES-FAMILLES-DE-LA-FORME-DE-CALCUL, compile_fam.cpp) : the sum families, each
+    // emitted as one loop at its first host ; its private nodes leave the schedule
+    struct FamCtx;
+    struct Family {
+        FamilyPlan               plan;
+        int                      id         = 0;
+        bool                     emitted    = false;
+        bool                     dismantled = false;
+        std::vector<std::string> hostExpr;  ///< per host, the variable of its lanes' sum
+        std::vector<int>         fused;     ///< an automaton : the families accumulated in its loop
+    };
+    Tree                          fFamRoot = nullptr;  ///< every root the emitter compiles
+    std::vector<Family>           fFamilies;
+    std::unordered_map<Tree, int> fFamHost;   ///< host sum -> its family
+    std::unordered_map<Tree, int> fFamGroup;  ///< an automaton's group -> its family
+    std::unordered_set<Tree>      fFamPrivate;
+    void                          planFamilies();
+    void                          famScheduleEdges(digraph<Tree>& G);
+    void                          checkFamilyOrder();
+    void                          dismantleFamily(Family& f);
+    void                          famSetup(FamCtx& g, const Family& f);
+    bool                          famWritable(const Family& f, std::string& why);
+    void                          famTables(FamCtx& g);
+    void                          emitFamily(Family& f);
+    void                          emitAutomaton(Family& f);
+    bool                          famAutoRead(Tree exp, const std::string& delayidx, std::string& out);
+    std::string                   generateFamilySum(Tree sig);
+    std::string                   famExpr(FamCtx& g, Tree t);
+    std::string                   famHist(FamCtx& g, Tree x, int k);
 
    public:
     ScalarCompiler(const std::string& name, const std::string& super, int numInputs, int numOutputs)
@@ -73,13 +221,14 @@ class ScalarCompiler : public Compiler {
     }
 
     virtual void compileMultiSignal(Tree lsig);
+    void         compileMultiSignalAux(Tree lsig);
     virtual void compileSingleSignal(Tree lsig);
 
    protected:
     virtual std::string CS(Tree sig);
     virtual std::string generateCode(Tree sig);
     virtual std::string generateCacheCode(Tree sig, const std::string& exp);
-    virtual std::string generateIotaCache(const std::string& exp);
+    virtual std::string generateIotaCache(const std::string& exp, bool headSafe = false);
     virtual std::string forceCacheCode(Tree sig, const std::string& exp);
     virtual std::string generateVariableStore(Tree sig, const std::string& exp);
 
@@ -100,12 +249,31 @@ class ScalarCompiler : public Compiler {
     void        conditionAnnotation(Tree t, Tree nc);
     void        conditionStatistics(Tree l);
     std::string getConditionCode(Tree t);
+    std::string guardedValue(Tree sig, const std::string& exp);
 
     // code generation
     std::string         generateXtended(Tree sig);
     virtual std::string generateDelayAccess(Tree sig, Tree arg, Tree size);
+    std::string         generateDelayAccessRaw(Tree sig, Tree exp, const std::string& delayidx);
+    std::string         generateDelayAccessRaw(Tree sig, Tree exp, int delay);
+    std::string         generateFIR(Tree sig, const tvec& coefs);
+    std::string         generateIIR(Tree sig, const tvec& coefs);
+    bool                fusableFirInput(Tree fir);
+    bool                firOccursOnce(Tree fir);
+    std::set<Tree>      fStoredFirs;  ///< the FIR filters compiled into a variable or a line
+    std::string         generateSum(Tree sig, const tvec& subs);
+    std::string         generateProd(Tree sig, const tvec& factors);
+    std::string         operandAtRate(Tree x);
     std::string         generatePrefix(Tree sig, Tree x, Tree e);
     std::string         generateBinOp(Tree sig, int opcode, Tree arg1, Tree arg2);
+    DefinitionIndex     fDefinitions;  // the subterms of compound definitions the program holds
+    std::string         generateNeg(Tree sig, Tree x);
+    std::string         compoundOperand(Tree x);
+    std::string         compoundSlowStore(int variability, const std::string& exp, bool isInt = false);
+    std::string         generateRemainder(Tree sig, Tree x, xtended* round);
+    std::string         generateTpt(Tree sig, Tree x);
+    std::string         generatePhase(Tree sig, Tree x, Tree p, bool byInverse);
+    std::string         generateMix(Tree sig, Tree c, Tree a, Tree b, MixForm form);
 
     std::string         generateFFun(Tree sig, Tree ff, Tree largs);
     virtual std::string generateWaveform(Tree sig);
@@ -124,6 +292,13 @@ class ScalarCompiler : public Compiler {
 
     bool        isSigSimpleRec(Tree sig);
     std::string generateRecProj(Tree sig, Tree exp, int i);
+    std::string generateIRM(Tree sig, Tree x, Tree p, IrmForm form);
+    std::string generateIRMError(Tree sig, Tree x, Tree p);
+    std::string generateMemoCall(Tree sig, xtendedCodegen* p, std::vector<std::string>& args, std::vector<Type>& types);
+
+
+    std::string generateBpf(Tree sig);
+    std::string generateBpfTable(Tree sig, Tree x, const struct BpfTable& tb);
     void        generateRec(Tree sig, Tree var, Tree le);
 
     std::string generateIntCast(Tree sig, Tree x);
@@ -166,6 +341,7 @@ class ScalarCompiler : public Compiler {
     std::string and2code(Tree oc);
 
     virtual DelayType analyzeDelayType(Tree sig);
+    DelayType         analyzeDelayTypeAux(Tree sig);
 };
 
 #endif

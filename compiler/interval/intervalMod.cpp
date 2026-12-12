@@ -1,4 +1,4 @@
-/* Copyright 2023 Yann ORLAREY
+/* Copyright 2020-2026 Yann Orlarey, Agathe Herrou, Stéphane Letz
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -22,6 +22,7 @@
 #include "check.hh"
 #include "interval_algebra.hh"
 #include "interval_def.hh"
+#include "directed_rounding.hh"
 
 namespace itv {
 
@@ -131,8 +132,37 @@ interval positiveFMod(const interval& x, const interval& y)
 }
 
 // fmod of two signed intervals
-interval interval_algebra::Mod(const interval& x, const interval& y)
+// Numeric kernel: integer C modulo for integer operands, otherwise numeric fmod.
+// Float/double floating bounds avoid rounded quotient tests and unsafe int casts;
+// Invalid-only domains yield empty; validity is attached by the public transfer.
+interval interval_algebra::numericMod(const interval& xIn, const interval& yIn) const
 {
+    const auto [x, y] = detail::int32Operands(xIn, yIn);
+    if (x.isEmpty() || y.isEmpty()) {
+        return empty();
+    }
+
+    // INTEGER modulo (C semantics) : the result has the SIGN of x and its magnitude is
+    // bounded by BOTH |x| and the largest divisor magnitude minus one. The float path
+    // below, correct for fmod, closes the bound at |y| -- one whole unit too wide for
+    // integers : int(sr) % 2 is [0, 1], not [0, 2].
+    if (detail::hasInt32Bounds(x) && detail::hasInt32Bounds(y)) {
+        const double m = std::max(std::fabs(y.lo()), std::fabs(y.hi()));
+        if (m == 0) {
+            return empty();  // y == [0, 0] : division by zero, no value to describe
+        }
+        // smallest NONZERO divisor magnitude : when |x| stays below it, x % y = x
+        const double mmin = (y.lo() > 0) ? y.lo() : ((y.hi() < 0) ? -y.hi() : 1.0);
+        if (x.lo() > -mmin && x.hi() < mmin) {
+            return x;
+        }
+        const double lo = (x.lo() >= 0) ? 0.0 : std::max(x.lo(), -(m - 1));
+        const double hi = (x.hi() <= 0) ? 0.0 : std::min(x.hi(), m - 1);
+        return {lo, hi, std::min(x.lsb(), y.lsb())};
+    }
+
+    if (detail::usesNativeBounds()) return detail::doubleFmodBounds(x, y);
+
     auto [xn, xp] = split(x);    // slipts x into a negative and a positive interval
     auto [yn, yp] = splitnz(y);  // slipts y into a negative and a positive interval (zero excluded)
 
@@ -152,30 +182,14 @@ interval interval_algebra::Mod(const interval& x, const interval& y)
     return bb + xnyn + xnyp + xpyn + xpyp;
 }
 
-void interval_algebra::testMod()
+// fmod carries the modulo semantics this file already computes : the two differ by
+// their NATURE (fmod is real whatever its operands, `%` on integers is an integer),
+// which is not an interval's business.
+// Numeric kernel: floating modulo; in float/double, even integer-looking inputs
+// follow fmod rather than C integer modulo. Validity is attached by the public transfer.
+interval interval_algebra::numericFmod(const interval& x, const interval& y) const
 {
-    // check("test algebra Mod", Mod(interval(-100, 100), 1.0), interval(nextafter(-1.0, 0.0),
-    // nextafter(1.0, 0.0))); check("test algebra Mod", Mod(interval(0, 100), 2), interval(0,
-    // nextafter(2.0, 0))); check("test algebra Mod", Mod(interval(0, 100), -1.0), interval(0,
-    // nextafter(1.0, 0)));
-    /* check("test algebra Mod", Mod(interval(5, 7), interval(4, 4.5)), interval(0.5, 3));
-    check("test algebra Mod", Mod(interval(5, 7), interval(8, 10)), interval(5, 7));
-    check("test algebra Mod", Mod(interval(-7, 7), interval(8, 10)), interval(-7, 7));
-    check("test algebra Mod", Mod(interval(0, 100), interval(7, 7)), interval(0, nextafter(7.0,
-    0.0)));*/
-
-    // analyzeBinaryMethod(10, 10000, "mod", interval(0, 10, -5), interval(0, 10, -5), fmod,
-    // &interval_algebra::Mod);
-    analyzeBinaryMethod(10, 10000, "mod", interval(0, 10, 1), interval(0, 10, 0), std::fmod,
-                        &interval_algebra::Mod);
-    /* analyzeBinaryMethod(10, 10000, "mod", interval(0, 10, 0), interval(0, 10, 0), fmod,
-    &interval_algebra::Mod); analyzeBinaryMethod(10, 10000, "mod", interval(0, 10, 0), interval(0,
-    10, -5), fmod, &interval_algebra::Mod);
-
-    analyzeBinaryMethod(10, 100000000, "mod", interval(3, 4, -3), interval(1.2, 1.4, -3), fmod,
-    &interval_algebra::Mod);*/
-    // analyzeBinaryMethod(10, 10000, "mod", interval(-10, 10, -5), interval(-10, 10, -5), fmod,
-    // &interval_algebra::Mod);
+    if (detail::usesNativeBounds()) return detail::doubleFmodBounds(x, y);
+    return Mod(x, y);
 }
-
 }  // namespace itv

@@ -79,7 +79,7 @@ Or to synchronize the *faust2ck* folder only:
     git commit -m "Faust updated to the latest version of faust2ck."
     git push
 
-Or to synchronize the *py2max* folder only (note that current used stable py2max version is v0.1.1):
+Or to synchronize the *py2max* folder only (note that current used stable py2max version is v0.4.1):
 
     git submodule update --remote --merge architecture/max-msp/py2max
     git add architecture/max-msp/py2max 
@@ -141,7 +141,6 @@ The most commonly used `faust2` scripts are:
     faust2graph             : svg graph
     faust2puredata          : PureData external
     faust2api               : API generator
-    faust2msp               : MaxMSP 5 external and patch
     faust2max6              : MaxMSP 6 (and later) external and patch
     faust2ios               : iOS app
     faust2ros               : ROS app

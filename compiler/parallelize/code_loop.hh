@@ -56,7 +56,14 @@
 
 class CodeLoop;
 
-typedef std::set<CodeLoop*> lclset;
+// The loops of one level are emitted in the order of this set. Ordering the
+// pointers themselves would follow the allocator, which on some systems hands
+// out addresses per CPU : the emitted order would then vary from one run to
+// the next. The rank is the creation order, which follows the traversal.
+struct CodeLoopOrder {
+    bool operator()(const CodeLoop* a, const CodeLoop* b) const;
+};
+typedef std::set<CodeLoop*, CodeLoopOrder> lclset;
 typedef std::vector<lclset> lclgraph;
 
 class CodeLoop : public virtual Garbageable {
@@ -69,6 +76,8 @@ class CodeLoop : public virtual Garbageable {
     int             fSize;           ///< number of iterations of the loop
     int             fOrder;          ///< used during topological sort
     int             fIndex;
+    int             fRank;        // creation order, the key of CodeLoopOrder
+    static int      sNextRank;
 
     BlockInst* fPreInst;
     BlockInst* fComputeInst;
@@ -79,9 +88,10 @@ class CodeLoop : public virtual Garbageable {
     int                  fUseCount;    ///< how many loops depend on this one
     std::list<CodeLoop*> fExtraLoops;  ///< extra loops that where in sequences
 
-    std::set<Tree>      fRecDependencies;  ///< Loops having recursive dependencies must be merged
-    std::set<CodeLoop*> fBackwardLoopDependencies;  ///< Loops that must be computed before this one
-    std::set<CodeLoop*> fForwardLoopDependencies;   ///< Loops that will be computed after this one
+    std::set<Tree, treeorder>      fRecDependencies;  ///< Loops having recursive dependencies must be merged
+    // ordered by rank, as the loops of a level : the tasks of -sch are activated in this order
+    lclset fBackwardLoopDependencies;  ///< Loops that must be computed before this one
+    lclset fForwardLoopDependencies;   ///< Loops that will be computed after this one
 
     void pushBlock(BlockInst* block, BlockInst* loop)
     {
@@ -109,6 +119,7 @@ class CodeLoop : public virtual Garbageable {
           fSize(size),
           fOrder(-1),
           fIndex(-1),
+          fRank(sNextRank++),
           fPreInst(new BlockInst()),
           fComputeInst(new BlockInst()),
           fPostInst(new BlockInst()),
@@ -125,6 +136,7 @@ class CodeLoop : public virtual Garbageable {
           fSize(size),
           fOrder(-1),
           fIndex(-1),
+          fRank(sNextRank++),
           fPreInst(new BlockInst()),
           fComputeInst(new BlockInst()),
           fPostInst(new BlockInst()),
@@ -151,14 +163,26 @@ class CodeLoop : public virtual Garbageable {
 
     bool isRecursive() { return fIsRecursive; }
 
-    int getIndex() { return fIndex; }
+    // a loop that reads back what it wrote at a previous sample (the line of an IIR, of an
+    // IRM) is recursive, though it defines no recursive symbol
+    void setRecursive() { fIsRecursive = true; }
 
-    std::set<CodeLoop*>& getForwardLoopDependencies() { return fForwardLoopDependencies; }
-    std::set<CodeLoop*>& getBackwardLoopDependencies() { return fBackwardLoopDependencies; }
+    int getIndex() { return fIndex; }
+    int getRank() const { return fRank; }
+
+    lclset& getForwardLoopDependencies() { return fForwardLoopDependencies; }
+    lclset& getBackwardLoopDependencies() { return fBackwardLoopDependencies; }
 
     ValueInst* getLoopIndex() { return IB::genLoadLoopVar(fLoopIndex); }
 
     ForLoopInst* generateScalarLoop(const std::string& counter, bool loop_var_in_bytes = false);
+
+    // The settled regime (InstructionsCompiler::finishSettledRegime) : the statement of the loop
+    // that computes the cone while a smoother moves, and the flag of a settled block. The scalar
+    // loop is then emitted twice : a settled block runs the loop without that statement
+    StatementInst* fSettledGuard = nullptr;
+    std::string    fSettledFlag;
+    StatementInst* generateScalarLoops(const std::string& counter);
 
     // For SYFALA : loop with a fixed size (known at compile time)
     ForLoopInst* generateFixedScalarLoop();
@@ -189,5 +213,10 @@ class CodeLoop : public virtual Garbageable {
     static void computeUseCount(CodeLoop* l);
     static void groupSeqLoops(CodeLoop* l, std::set<CodeLoop*>& visited);
 };
+
+inline bool CodeLoopOrder::operator()(const CodeLoop* a, const CodeLoop* b) const
+{
+    return a->getRank() < b->getRank();
+}
 
 #endif

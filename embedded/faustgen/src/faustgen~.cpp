@@ -3,16 +3,16 @@
  Copyright (C) 2012-2024 GRAME, Centre National de Creation Musicale
  ---------------------------------------------------------------------
  This Architecture section is free software; you can redistribute it
- and/or modify it under the terms of the GNU General Public License
- as published by the Free Software Foundation; either version 3 of
+ and/or modify it under the terms of the GNU Lesser General Public License
+ as published by the Free Software Foundation; either version 2.1 of
  the License, or (at your option) any later version.
  
  This program is distributed in the hope that it will be useful,
  but WITHOUT ANY WARRANTY; without even the implied warranty of
  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- GNU General Public License for more details.
+ GNU Lesser General Public License for more details.
  
- You should have received a copy of the GNU General Public License
+ You should have received a copy of the GNU Lesser General Public License
  along with this program; If not, see <http://www.gnu.org/licenses/>.
  
  EXCEPTION : As a special exception, you may create a larger work
@@ -30,7 +30,11 @@
 #endif
 
 #include "faustgen_factory.h"
+#include "faustgen_cache.h"
 #include "faustgen~.h"
+
+// The report clock's callback (defined with faustgen::report)
+static void report_tick(faustgen* x);
 
 using namespace std;
 
@@ -41,6 +45,16 @@ std::map<string, faustgen_factory*> faustgen_factory::gFactoryMap;
 
 std::list<GUI*> GUI::fGuiList;
 ztimedmap GUI::gTimedZoneMap;
+
+namespace {
+
+// GUI keeps a module-wide registry, whereas factories have independent
+// locks. This lock serializes registry mutation with a global GUI refresh.
+std::recursive_mutex gGUIRegistryMutex;
+using RecursiveLock = std::lock_guard<std::recursive_mutex>;
+using TryRecursiveLock = std::unique_lock<std::recursive_mutex>;
+
+}
 
 //====================
 // Faust DSP Instance
@@ -79,6 +93,8 @@ faustgen::faustgen(t_symbol* sym, long ac, t_atom* argv)
     fEditor = nullptr;
     fMute = false;
     fRNBOAttr = false;
+    fReportPeriod = 0;
+    fReportClock = clock_new((t_object*)this, (method)report_tick);
    
     // sym can be "faustgen~" or "mc.faustgen~"
     m_is_mc = (string(sym->s_name) == "mc.faustgen~");
@@ -95,6 +111,13 @@ faustgen::faustgen(t_symbol* sym, long ac, t_atom* argv)
             // Check "@rnbo" attribute
             if (strcmp(atom_getsym(ap)->s_name, "@rnbo") == 0) {
                 fRNBOAttr = true;
+            // Check "@report <ms>" attribute
+            } else if (strcmp(atom_getsym(ap)->s_name, "@report") == 0) {
+                if (i + 1 < ac && (atom_gettype(ap + 1) == A_LONG || atom_gettype(ap + 1) == A_FLOAT)) {
+                    // (std::max): windows.h, through the Max SDK, defines a max macro
+                    fReportPeriod = (std::max)(0L, long(atom_getfloat(ap + 1)));
+                    i++; ap++;
+                }
             } else {
                 res = allocate_factory(atom_getsym(ap)->s_name);
             }
@@ -126,15 +149,21 @@ faustgen::faustgen(t_symbol* sym, long ac, t_atom* argv)
     }
     
     create_dsp(true);
+    schedule_report();
 }
 
 // Called upon deleting the object inside the patcher
 faustgen::~faustgen()
 {
+    // No report once the DSP is gone
+    clock_unset(fReportClock);
+    object_free(fReportClock);
+    fReportClock = nullptr;
+    
     // Stop audio work before removing the instance
-    fDSPfactory->lock_audio();
+    lock_audio();
     free_dsp();
-    fDSPfactory->unlock_audio();
+    unlock_audio();
     
     if (fEditor) {
         object_free(fEditor);
@@ -151,7 +180,7 @@ faustgen::~faustgen()
 // Fill the Max assist strings for inlets/outlets
 void faustgen::assist(void* b, long msg, long a, char* dst)
 {
-    fDSPfactory->lock_audio();
+    lock_audio();
     fDSPfactory->lock_ui();
     {
         if (m_is_mc) {
@@ -189,12 +218,17 @@ void faustgen::assist(void* b, long msg, long a, char* dst)
         }
     }
     fDSPfactory->unlock_ui();
-    fDSPfactory->unlock_audio();
+    unlock_audio();
 }
 
 // Release DSP, UI, MIDI, and OSC resources
 void faustgen::free_dsp()
 {
+    // Keep the global GUI registry stable while its MIDI and OSC entries are
+    // removed. Deleting an OSCUI also stops its process-wide OSC streams.
+    RecursiveLock gui_lock(gGUIRegistryMutex);
+    RecursiveLock osc_lock(oscfaust::OSCControler::globalMutex());
+
     // Save controller state
     if (fSavedUI) {
         fSavedUI->save();
@@ -202,6 +236,15 @@ void faustgen::free_dsp()
         fSavedUI = nullptr;
     }
     
+    // The multichannel adapter borrows fDSP, so release it first.
+    delete fMCDSP;
+    fMCDSP = nullptr;
+
+    // A polyphonic DSP keeps the MidiUI as its MIDI interface.  Destroy the
+    // DSP while that interface is still alive so it can unregister itself.
+    delete fDSP;
+    fDSP = nullptr;
+
     delete fMidiUI;
     fMidiUI = nullptr;
     
@@ -210,12 +253,6 @@ void faustgen::free_dsp()
  
     delete fDSPUI;
     fDSPUI = nullptr;
-    
-    delete fDSP;
-    fDSP = nullptr;
-    
-    delete fMCDSP;
-    fMCDSP = nullptr;
 }
 
 // Parse a JSON string into a Max dictionary object
@@ -321,7 +358,15 @@ void faustgen::anything(long inlet, t_symbol* s, long ac, t_atom* av)
             
         } else if (ac > 0) {
             // Standard parameter name
-            FAUSTFLOAT value = (av[0].a_type == A_LONG) ? FAUSTFLOAT(av[0].a_w.w_long) : FAUSTFLOAT(av[0].a_w.w_float);
+            FAUSTFLOAT value;
+            if (atom_gettype(&av[0]) == A_LONG) {
+                value = FAUSTFLOAT(av[0].a_w.w_long);
+            } else if (atom_gettype(&av[0]) == A_FLOAT) {
+                value = FAUSTFLOAT(av[0].a_w.w_float);
+            } else {
+                post("Invalid argument in parameter setting");
+                goto unlock;
+            }
             res = fDSPUI->setValue(name, value);
             if (!res) {
                 post("Unknown parameter : %s", (s)->s_name);
@@ -339,6 +384,14 @@ void faustgen::anything(long inlet, t_symbol* s, long ac, t_atom* av)
 void faustgen::compileoptions(long inlet, t_symbol* s, long argc, t_atom* argv)
 {
     fDSPfactory->compileoptions(inlet, s, argc, argv);
+}
+
+// Empty the disk cache of compiled code: the objects compile their source again when
+// they are next compiled (the current DSPs are kept)
+void faustgen::clearcache(long inlet, t_symbol* s, long argc, t_atom* argv)
+{
+    int removed = faustgen_cache::clear();
+    post("Cache of compiled code '%s' cleared, %d entries removed", faustgen_cache::directory().c_str(), removed);
 }
 
 // Load Faust source code from disk
@@ -360,12 +413,13 @@ void faustgen::polyphony(long inlet, t_symbol* s, long ac, t_atom* av)
         post("polyphony requires a long argument (voices)");
     } else {
         
-        fDSPfactory->lock_audio();
+        lock_audio();
         fDSPfactory->lock_ui();
         {
             free_dsp();
             fDSP = fDSPfactory->create_dsp_instance(av[0].a_w.w_long);
             assert(fDSP);
+            fVoices = fDSPfactory->last_voices();
             
             // Init all controller (UI, MIDI, Soundfile)
             init_controllers();
@@ -373,14 +427,17 @@ void faustgen::polyphony(long inlet, t_symbol* s, long ac, t_atom* av)
             // Prepare JSON
             fDSPfactory->make_json(fDSP);
             
-            // Send JSON to JS script
-            create_jsui();
-            
             // Initialize at the system's sampling rate
             fDSP->init(sys_getsr());
+            
+            // Polyphony changes the controls: all reported again
+            fReported.clear();
         }
         fDSPfactory->unlock_ui();
-        fDSPfactory->unlock_audio();
+        unlock_audio();
+        
+        // Mono and polyphonic voices are not the same wasm (internal or external memory)
+        announce_dsp();
     }
 }
 
@@ -444,6 +501,102 @@ void faustgen::dump(long inlet, t_symbol* s, long ac, t_atom* av)
     dump_outputs();
 }
 
+// Send 'json <text>' on the control outlet: for a v8 or node.script object,
+// which create_jsui does not reach (it only notifies js objects)
+void faustgen::send_json()
+{
+    t_atom json;
+    atom_setsym(&json, gensym(fDSPfactory->get_json()));
+    outlet_anything(m_control_outlet, gensym("json"), 1, &json);
+}
+
+// Answer 'json' with the DSP's JSON on the control outlet
+void faustgen::json(long inlet, t_symbol* s, long ac, t_atom* av)
+{
+    send_json();
+}
+
+// The report clock's callback, on the scheduler thread
+static void report_tick(faustgen* x)
+{
+    x->report_changes();
+}
+
+// Start the report clock when 'report' is on, stop it otherwise
+void faustgen::schedule_report()
+{
+    if (fReportPeriod > 0) {
+        clock_fdelay(fReportClock, double(fReportPeriod));
+    } else {
+        clock_unset(fReportClock);
+    }
+}
+
+// 'report <ms>': every ms, send on the control outlet the input controls
+// whose value changed, whatever changed them (a message, MIDI, OSC, init,
+// a preset), and the bargraphs that changed, instead of every bargraph at
+// every audio block; as [path, cur, min, max], like 'dump'. A new DSP sends
+// its JSON ('json <text>'), then all its controls. 'report 0' (the default)
+// goes back to bargraphs at every block.
+void faustgen::report(long inlet, t_symbol* s, long ac, t_atom* av)
+{
+    if (ac != 1 || (atom_gettype(&av[0]) != A_LONG && atom_gettype(&av[0]) != A_FLOAT)) {
+        post("Should be : report <ms> (0 to stop)");
+        return;
+    }
+    long period = (std::max)(0L, long(atom_getfloat(&av[0])));
+    bool starting = (fReportPeriod == 0 && period > 0);
+    fReportPeriod = period;
+    if (starting) {
+        // From the start: the JSON, then every control
+        fDSPfactory->lock_ui();
+        fReported.clear();
+        fDSPfactory->unlock_ui();
+        send_json();
+    }
+    schedule_report();
+}
+
+// Send the controls whose value changed since they were last sent
+void faustgen::report_changes()
+{
+    struct Change { t_symbol* path; FAUSTFLOAT cur, min, max; };
+    std::vector<Change> changes;
+    
+    // Collected under the lock, sent after it: what the outlet triggers
+    // downstream may well come back to this object
+    fDSPfactory->lock_ui();
+    if (fDSPUI) {
+        auto collect = [&](mspUI::iterator begin, mspUI::iterator end) {
+            for (mspUI::iterator it = begin; it != end; it++) {
+                FAUSTFLOAT cur = (*it).second->getValue();
+                auto last = fReported.find((*it).first);
+                bool same = (last != fReported.end())
+                    && (last->second == cur || (std::isnan(last->second) && std::isnan(cur)));
+                if (!same) {
+                    fReported[(*it).first] = cur;
+                    changes.push_back({gensym((*it).first.c_str()), cur,
+                                       (*it).second->getMinValue(), (*it).second->getMaxValue()});
+                }
+            }
+        };
+        collect(fDSPUI->begin2(), fDSPUI->end2());
+        collect(fDSPUI->begin4(), fDSPUI->end4());
+    }
+    fDSPfactory->unlock_ui();
+    
+    for (const Change& change : changes) {
+        t_atom myList[4];
+        atom_setsym(&myList[0], change.path);
+        atom_setfloat(&myList[1], change.cur);
+        atom_setfloat(&myList[2], change.min);
+        atom_setfloat(&myList[3], change.max);
+        outlet_list(m_control_outlet, 0, 4, myList);
+    }
+    
+    schedule_report();
+}
+
 // Configure OSC destinations using 'IP inport outport xmit bundle'
 void faustgen::osc(long inlet, t_symbol* s, long ac, t_atom* av)
 {
@@ -459,9 +612,14 @@ void faustgen::osc(long inlet, t_symbol* s, long ac, t_atom* av)
             return;
         }
         
-        fDSPfactory->lock_audio();
+        lock_audio();
         fDSPfactory->lock_ui();
         {
+            // OSCUI participates in GUI's process-wide registry and owns a
+            // reference to process-wide OSC streams.
+            RecursiveLock gui_lock(gGUIRegistryMutex);
+            RecursiveLock osc_lock(oscfaust::OSCControler::globalMutex());
+
             delete fOSCUI;
             
             const char* argv1[32];
@@ -499,7 +657,7 @@ void faustgen::osc(long inlet, t_symbol* s, long ac, t_atom* av)
             post(fOSCUI->getInfos().c_str());
         }
         fDSPfactory->unlock_ui();
-        fDSPfactory->unlock_audio();
+        unlock_audio();
     } else {
         post("Should be : osc 'IP inport outport xmit(0|1|2) bundle(0|1)'");
     }
@@ -508,7 +666,13 @@ void faustgen::osc(long inlet, t_symbol* s, long ac, t_atom* av)
 // Route raw MIDI bytes into the Faust MIDI handler
 void faustgen::midievent(long inlet, t_symbol* s, long ac, t_atom* av)
 {
-    if (ac > 0) {
+    if ((ac > 0) && (ac <= 3)) {
+        for (int i = 0; i < ac; ++i) {
+            if (atom_gettype(&av[i]) != A_LONG) {
+                post("MIDI event bytes must be integers");
+                return;
+            }
+        }
         int type = (int)av[0].a_w.w_long & 0xf0;
         int channel = (int)av[0].a_w.w_long & 0x0f;
         if (ac == 1) {
@@ -673,8 +837,9 @@ inline void faustgen::perform(int vs, t_sample** inputs, long numins, t_sample**
         memset(outputs[chan], 0, sizeof(t_sample) * vs);
     }
     
-    // Possibly compute DSP
-    if (!fMute && fDSPfactory->try_lock_audio()) {
+    // Possibly compute DSP: the mutex of this object only, as the other objects of the factory
+    // may compute at the same time on other threads (poly~ @parallel 1)
+    if (!fMute && fAudioMutex.try_lock()) {
         // Has to be tested again when the lock has been taken...
         if (fDSP) {
             if (m_is_mc) {
@@ -688,12 +853,23 @@ inline void faustgen::perform(int vs, t_sample** inputs, long numins, t_sample**
             } else {
                 fDSP->compute(vs, reinterpret_cast<FAUSTFLOAT**>(inputs), reinterpret_cast<FAUSTFLOAT**>(outputs));
             }
-            // Use the right outlet to output messages
-            dump_outputs();
+            // Use the right outlet to output messages: at every block, unless
+            // 'report' sends only the bargraphs that changed, from its clock
+            if (fReportPeriod == 0) {
+                dump_outputs();
+            }
             // Done for fMidiUI and fOSCUI
-            GUI::updateAllGuis();
+            // Do not ever block the audio callback. A concurrent UI/OSC
+            // reconfiguration simply defers this refresh to a later block.
+            TryRecursiveLock gui_lock(gGUIRegistryMutex, std::try_to_lock);
+            if (gui_lock.owns_lock()) {
+                TryRecursiveLock osc_lock(oscfaust::OSCControler::globalMutex(), std::try_to_lock);
+                if (osc_lock.owns_lock()) {
+                    GUI::updateAllGuis();
+                }
+            }
         }
-        fDSPfactory->unlock_audio();
+        unlock_audio();
     }
 }
 
@@ -764,6 +940,10 @@ void faustgen::hilight_error(const string& error)
 // Build control, MIDI, soundfile, and state UIs for the DSP
 void faustgen::init_controllers()
 {
+    // MidiUI is registered in GUI::fGuiList. Its replacement must not race
+    // with GUI::updateAllGuis() in another faustgen~ audio callback.
+    RecursiveLock gui_lock(gGUIRegistryMutex);
+
     // Initialize User Interface (here connnection with controls)
     delete fDSPUI;
     fDSPUI = new mspUI();
@@ -787,11 +967,12 @@ void faustgen::init_controllers()
 // Create and initialize a new DSP instance, wiring up audio and UI
 void faustgen::create_dsp(bool init)
 {
-    fDSPfactory->lock_audio();
+    lock_audio();
     fDSPfactory->lock_ui();
     {
         fDSP = fDSPfactory->create_dsp_aux();
         assert(fDSP);
+        fVoices = fDSPfactory->last_voices();
         
         // Init all controllers (UI, MIDI, Soundfile)
         init_controllers();
@@ -823,11 +1004,62 @@ void faustgen::create_dsp(bool init)
             dsp_status("start");
         }
         
-        // Send JSON to JS script
-        create_jsui();
+        // A new DSP: every control is reported again, after its JSON
+        fReported.clear();
     }
     fDSPfactory->unlock_ui();
-    fDSPfactory->unlock_audio();
+    unlock_audio();
+    
+    // Outside the locks: the wasm compilation must not hold the audio back
+    announce_dsp();
+}
+
+// A new DSP: its wasm for the phones first (when 'wasm' is set), then its JSON, to the
+// js objects and, with 'report', on the control outlet. In that order, so that whoever
+// hears of the new JSON finds the wasm that goes with it.
+void faustgen::announce_dsp()
+{
+    export_wasm();
+    create_jsui();
+    if (fReportPeriod > 0) {
+        send_json();
+    }
+}
+
+// Write the DSP compiled to wasm in fWasmFolder, if set
+void faustgen::export_wasm()
+{
+    if (fWasmFolder.empty()) {
+        return;
+    }
+    string error;
+    bool poly = fVoices > 0;
+    if (fDSPfactory->write_wasm(fWasmFolder, poly, error)) {
+        post("DSP compiled to wasm in %s%s", fWasmFolder.c_str(), poly ? " (polyphonic voice)" : "");
+    } else {
+        post("DSP not compiled to wasm: %s", error.c_str());
+    }
+}
+
+// 'wasm <folder>': from now on, write each DSP compiled to wasm in folder, as faustwasm
+// runs it on a phone (dsp-module.wasm and dsp-meta.json), starting with the current one;
+// 'wasm' alone stops
+void faustgen::wasm(long inlet, t_symbol* s, long ac, t_atom* av)
+{
+    if (ac == 0) {
+        fWasmFolder.clear();
+        return;
+    }
+    if (ac != 1 || atom_gettype(&av[0]) != A_SYM) {
+        post("Should be : wasm <folder> (or wasm alone to stop)");
+        return;
+    }
+    fWasmFolder = atom_getsym(&av[0])->s_name;
+    // Without a trailing separator, which write_wasm adds
+    while (fWasmFolder.size() > 1 && fWasmFolder.back() == '/') {
+        fWasmFolder.pop_back();
+    }
+    export_wasm();
 }
 
 // Mark the patcher dirty so Max saves updated state
@@ -961,6 +1193,9 @@ extern "C" void ext_main(void* r)
     // Process the "compileoptions" message, to add optional compilation possibilities
     REGISTER_METHOD_GIMME(faustgen, compileoptions);
     
+    // Process the "clearcache" message, to empty the disk cache of compiled code
+    REGISTER_METHOD_GIMME(faustgen, clearcache);
+
     // Process the "midievent" message
     REGISTER_METHOD_GIMME(faustgen, midievent);
     
@@ -975,6 +1210,15 @@ extern "C" void ext_main(void* r)
     
     // Process the "osc" message
     REGISTER_METHOD_GIMME(faustgen, osc);
+    
+    // Register inside Max the faustgen::json method
+    REGISTER_METHOD_GIMME(faustgen, json);
+    
+    // Register inside Max the faustgen::report method
+    REGISTER_METHOD_GIMME(faustgen, report);
+    
+    // Register inside Max the faustgen::wasm method
+    REGISTER_METHOD_GIMME(faustgen, wasm);
     
     // Process the "multichanneloutputs" message
     REGISTER_METHOD_MULTICHANNELOUPUTS(faustgen, multichanneloutputs);

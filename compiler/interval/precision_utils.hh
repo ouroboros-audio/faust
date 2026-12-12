@@ -1,6 +1,22 @@
+/* Copyright 2020-2026 Yann Orlarey, Agathe Herrou, Stéphane Letz
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 #pragma once
 
 #include <cmath>
+#include <climits>
 #include "check.hh"
 
 /**
@@ -59,8 +75,11 @@ int lsb_number(double x)
  */
 int exactPrecisionUnary(ufun f, long double x, long double u)
 {
-    int res = floor((double)log2(std::abs(f(x + u) - f(x))));
-    return res;
+    // Coincident evaluations yield log2(0), and invalid/huge steps can yield
+    // NaN or infinity. Return the existing fallback sentinel before any int cast.
+    const double estimate = floor((double)log2(std::abs(f(x + u) - f(x))));
+    return std::isfinite(estimate) && estimate > INT_MIN && estimate <= INT_MAX
+        ? int(estimate) : INT_MIN;
 }
 
 /**
@@ -74,6 +93,7 @@ int exactPrecisionUnary(ufun f, long double x, long double u)
  */
 int exactPrecisionUnaryBackwards(ufun f, ufun finv, double x, double u)
 {
-    int res = ceil((double)log2(std::abs(finv(f(x) + u) - x)));
-    return res;
+    const double estimate = ceil((double)log2(std::abs(finv(f(x) + u) - x)));
+    return std::isfinite(estimate) && estimate > INT_MIN && estimate <= INT_MAX
+        ? int(estimate) : INT_MIN;
 }

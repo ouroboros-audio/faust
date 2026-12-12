@@ -21,6 +21,7 @@
 
 #include <climits>
 
+#include "xtendedCodegen.hh"
 #include "Text.hh"
 #include "c_code_container.hh"
 #include "exception.hh"
@@ -200,8 +201,14 @@ void CCodeContainer::produceInternal()
               << subst("* dsp, int $0, int* " + fTableName + ") {", counter);
     } else {
         tab(n, *fOut);
+        // In fixed-point mode the table is declared with the element type
+        // derived from its content signal's interval, so the fill function
+        // must name that same type. ifloat() gives the generic fixpoint_t,
+        // which does not match and does not compile.
+        CStringTypeManager tm(xfloat(), "*");
+        string elem = (fTableElemType) ? tm.generateType(fTableElemType) : ifloat();
         *fOut << "static void fill" << fKlassName << "(" << fKlassName
-              << subst("* dsp, int $0, $1* " + fTableName + ") {", counter, ifloat());
+              << subst("* dsp, int $0, $1* " + fTableName + ") {", counter, elem);
     }
     tab(n + 1, *fOut);
     fCodeProducer->Tab(n + 1);
@@ -211,6 +218,55 @@ void CCodeContainer::produceInternal()
 
     back(1, *fOut);
     *fOut << "}" << endl;
+}
+
+void CCodeContainer::printArithmeticHelpers(int n)
+{
+    // Two's-complement wrapping integer arithmetic: signed overflow is UB in
+    // C and newer compilers exploit it at -O2/-O3 (the integer noise LCG
+    // miscompiles), so int add/sub/mul render as these helpers. The guard
+    // keeps multiple DSP structs in one translation unit legal.
+    *fOut << "#ifndef FAUST_INT_WRAP" << endl;
+    *fOut << "#define FAUST_INT_WRAP" << endl;
+    *fOut << "static inline int faust_wrap_add(int a, int b) { return (int)((unsigned int)a + "
+             "(unsigned int)b); }"
+          << endl;
+    *fOut << "static inline int faust_wrap_sub(int a, int b) { return (int)((unsigned int)a - "
+             "(unsigned int)b); }"
+          << endl;
+    *fOut << "static inline int faust_wrap_mul(int a, int b) { return (int)((unsigned int)a * "
+             "(unsigned int)b); }"
+          << endl;
+    *fOut << "#endif" << endl;
+    // Int32 shifts and abs in a defined form : a shift count taken modulo 32, a left shift on
+    // the unsigned bits, abs(INT_MIN) = INT_MIN ; written where the operands do not prove
+    // the plain form defined
+    // the real max and min (LES-NAN-DU-MAX-ET-DU-MIN), before every class that uses them
+    xtendedCodegen::printMinMaxHelpers(*fOut);
+    *fOut << "#ifndef FAUST_INT_SHIFT" << endl;
+    *fOut << "#define FAUST_INT_SHIFT" << endl;
+    *fOut << "static inline int faust_wrap_shl(int a, int k) { return (int)((unsigned int)a << (k & 31)); }" << endl;
+    *fOut << "static inline int faust_wrap_shr(int a, int k) { return a >> (k & 31); }" << endl;
+    *fOut << "static inline int faust_wrap_ushr(int a, int k) { return (int)((unsigned int)a >> (k & 31)); }" << endl;
+    *fOut << "static inline int faust_wrap_abs(int a) { return (a < 0) ? (int)(0u - (unsigned int)a) : a; }" << endl;
+    *fOut << "#endif" << endl;
+
+    // -ftz 2 tests the exponent bits of real values: memcpy reads them from
+    // any expression without breaking strict aliasing, and compiles to a move.
+    if (gGlobal->gFTZMode == 2) {
+        *fOut << "#ifndef FAUST_FLOAT_BITS" << endl;
+        *fOut << "#define FAUST_FLOAT_BITS" << endl;
+        *fOut << "#include <stdint.h>" << endl;
+        *fOut << "#include <string.h>" << endl;
+        *fOut << "static inline int faust_float_bits(float x) { int r; memcpy(&r, &x, "
+                 "sizeof(r)); return r; }"
+              << endl;
+        *fOut << "static inline int64_t faust_double_bits(double x) { int64_t r; memcpy(&r, &x, "
+                 "sizeof(r)); return r; }"
+              << endl;
+        *fOut << "#endif" << endl;
+    }
+    tab(n, *fOut);
 }
 
 void CCodeContainer::produceClass()
@@ -234,6 +290,20 @@ void CCodeContainer::produceClass()
     printLibrary(*fOut);
     printIncludeFile(*fOut);
 
+    printArithmeticHelpers(n);
+
+    // Before the generators : a generator that reads a table bounds its index
+    *fOut << "#ifdef __APPLE__ " << endl;
+    *fOut << "#define exp10f __exp10f" << endl;
+    *fOut << "#define exp10 __exp10" << endl;
+    *fOut << "#endif" << endl;
+
+    *fOut << "#ifndef FAUSTMAXI" << endl;
+    *fOut << "#define FAUSTMAXI" << endl;
+    *fOut << "static inline int faustmaxi(int a, int b) { return (a > b) ? a : b; }" << endl;
+    *fOut << "static inline int faustmini(int a, int b) { return (a < b) ? a : b; }" << endl;
+    *fOut << "#endif" << endl;
+
     if (gGlobal->gInlineTable) {
         // Sub containers are merged in the main class
         mergeSubContainers();
@@ -250,18 +320,6 @@ void CCodeContainer::produceClass()
     tab(n, *fOut);
     *fOut << "#ifndef FAUSTCLASS " << endl;
     *fOut << "#define FAUSTCLASS " << fKlassName << endl;
-    *fOut << "#endif" << endl;
-    tab(n, *fOut);
-
-    *fOut << "#ifdef __APPLE__ " << endl;
-    *fOut << "#define exp10f __exp10f" << endl;
-    *fOut << "#define exp10 __exp10" << endl;
-    *fOut << "#endif" << endl;
-
-    *fOut << "#ifndef FAUSTMAXI" << endl;
-    *fOut << "#define FAUSTMAXI" << endl;
-    *fOut << "static inline int faustmaxi(int a, int b) { return (a > b) ? a : b; }" << endl;
-    *fOut << "static inline int faustmini(int a, int b) { return (a < b) ? a : b; }" << endl;
     *fOut << "#endif" << endl;
 
     tab(n, *fOut);
@@ -636,6 +694,8 @@ void CScalarCodeContainer1::produceClass()
     printLibrary(*fOut);
     printIncludeFile(*fOut);
 
+    printArithmeticHelpers(n);
+
     // Sub containers are merged in the main class
     faustassert(gGlobal->gInlineTable);
     mergeSubContainers();
@@ -765,7 +825,7 @@ void CCodeContainer::produceMetadata(int tabs)
         } else {
             // But the "author" meta data is accumulated, the upper level becomes the main author
             // and sub-levels become "contributor"
-            for (set<Tree>::iterator j = i.second.begin(); j != i.second.end(); j++) {
+            for (set<Tree, treeorder>::iterator j = i.second.begin(); j != i.second.end(); j++) {
                 if (j == i.second.begin()) {
                     tab(tabs + 1, *fOut);
                     *fOut << "m->declare(m->metaInterface, \"" << *(i.first) << "\", " << **j
@@ -811,7 +871,8 @@ void CScalarCodeContainer::generateComputeAux(int n)
     generateComputeBlock(fCodeProducer);
 
     // Generates one single scalar loop
-    ForLoopInst* loop = fCurLoop->generateScalarLoop(fFullCount);
+    // twice under the settled regime (CodeLoop::generateScalarLoops)
+    StatementInst* loop = fCurLoop->generateScalarLoops(fFullCount);
     loop->accept(fCodeProducer);
 
     /*

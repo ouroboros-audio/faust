@@ -32,6 +32,7 @@
 #include <sstream>
 #include <vector>
 
+#include "aterm.hh"
 #include "compatibility.hh"
 #include "doc.hh"
 #include "doc_compile.hh"
@@ -48,7 +49,7 @@
 #include "sigtyperules.hh"
 #include "simplify.hh"
 #include "tlib.hh"
-#include "xtended.hh"
+#include "xtendedCodegen.hh"
 
 using namespace std;
 
@@ -107,8 +108,9 @@ Lateq* DocCompiler::compileLateq(Tree L, Lateq* compiledEqn)
                 fLateq->addOutputSigFormula(subst("y(t) = $0", CS(sig, priority)));
                 gGlobal->gDocNoticeFlagMap["outputsig"] = true;
             } else {
-                fLateq->addOutputSigFormula(
-                    subst("$0(t) = $1", getFreshID("y"), CS(sig, priority)));
+                string yname = getFreshID("y");
+                string ycode = CS(sig, priority);
+                fLateq->addOutputSigFormula(subst("$0(t) = $1", yname, ycode));
                 gGlobal->gDocNoticeFlagMap["outputsigs"] = true;
             }
         }
@@ -205,6 +207,53 @@ string DocCompiler::generateCode(Tree sig, int priority)
     } else if (isSigBinOp(sig, &i, x, y)) {
         printGCCall(sig, "generateBinOp");
         return generateBinOp(sig, i, x, y, priority);
+    } else if (tvec terms; isSigSum(sig, terms)) {
+        printGCCall(sig, "generateSum");
+        return generateSum(sig, terms, priority);
+    } else if (tvec factors; isSigProd(sig, factors)) {
+        printGCCall(sig, "generateProd");
+        return generateProd(sig, factors, priority);
+    } else if (tvec fir; isSigFIR(sig, fir)) {
+        printGCCall(sig, "generateFIR");
+        return generateFIR(sig, fir, priority);
+    } else if (tvec iir; isSigIIR(sig, iir)) {
+        printGCCall(sig, "generateIIR");
+        return generateIIR(sig, iir, priority);
+    } else if (Tree bx; isSigBpf(sig)) {
+        // Bpf(x; t; r) : r0 if x < t1, r1 if x < t2, ..., rn otherwise
+        printGCCall(sig, "generateBpf");
+        tvec bt, br;
+        isSigBpf(sig, bx, bt, br);
+        string sx    = CS(bx, 0);
+        string cases = "";
+        for (size_t k = 0; k < bt.size(); k++) {
+            string rk = CS(br[k], 0);
+            string tk = CS(bt[k], 0);
+            cases += subst("$0 & \\mathrm{if}\\; $1 < $2 \\\\ ", rk, sx, tk);
+        }
+        string last = CS(br.back(), 0);
+        cases += subst("$0 & \\mathrm{otherwise}", last);
+        return generateCacheCode(sig, subst("\\left\\{\\begin{array}{ll} $0 \\end{array}\\right.", cases));
+    } else if (Tree ix, ip; isSigIRM(sig, ix, ip)) {
+        // IRM(x; p) : y(t) = (1 - p) x(t) + p y(t-1)
+        printGCCall(sig, "generateIRM");
+        int    sub   = gBinOpLateqTable[kSub]->fPriority;
+        int    mul   = gBinOpLateqTable[kMul]->fPriority;
+        string times = gBinOpLateqTable[kMul]->fName;
+        string y     = subst("y_{$0}", T(int(sig->serial())));
+        string w     = CS(ip, sub);
+        string sx    = CS(ix, mul);
+        string sp    = CS(ip, mul);
+        string def   = subst("\\left(1 - $0\\right) $1 $2 + $3 $1 $4(t-1)", w, times, sx, sp, y);
+        return generateCacheCode(sig, subst("$0 \\;\\mathrm{where}\\; $1(t) = $2", y, y, def));
+    } else if (isSigNeg(sig, x)) {
+        printGCCall(sig, "generateNeg");
+        int mul = gBinOpLateqTable[kMul]->fPriority;
+        return generateCacheCode(sig, subst("-$0", CS(x, mul)));
+    } else if (Tree c, a, b; isSigFrac(sig, x) || isSigCfrac(sig, x) || isSigTpt(sig, x) ||
+                                 isSigMix(sig, c, a, b) || isSigPhase(sig, a, b)) {
+        printGCCall(sig, "generateCompound");
+        return generateCompound(sig, priority);
     } else if (isSigFFun(sig, ff, largs)) {
         printGCCall(sig, "generateFFun");
         return generateFFun(sig, ff, largs, priority);
@@ -445,6 +494,125 @@ string DocCompiler::generateControl(Tree sig, Tree arg1, Tree arg2, int priority
     return generateBinOp(sig, kMul, arg1, arg2, priority);
 }
 
+/**
+ * The compound operations, written as their definitions : x - floor(x), x - rint(x),
+ * x / (x + 1), (1 - c) a + c b, (x mod p) / p.
+ */
+string DocCompiler::generateCompound(Tree sig, int priority)
+{
+    Tree   x, c, a, b;
+    int    sub   = gBinOpLateqTable[kSub]->fPriority;
+    int    add   = gBinOpLateqTable[kAdd]->fPriority;
+    int    mul   = gBinOpLateqTable[kMul]->fPriority;
+    string times = gBinOpLateqTable[kMul]->fName;
+    auto   paren = [&](int own, const string& s) {
+        return (own < priority) ? subst(" \\left($0\\right) ", s) : s;
+    };
+    if (isSigFrac(sig, x) || isSigCfrac(sig, x)) {
+        xtended*       round = isSigFrac(sig, x) ? gGlobal->gFloorPrim : gGlobal->gRintPrim;
+        vector<string> args{CS(x, 0)};
+        vector<Type>   types{getCertifiedSigType(x)};
+        string         r = static_cast<xtendedCodegen*>(round)->generateLateq(fLateq, args, types);
+        return generateCacheCode(sig, paren(sub, subst("$0 - $1", CS(x, sub), r)));
+    }
+    if (isSigTpt(sig, x)) {
+        return generateCacheCode(sig, subst("\\frac{$0}{$0 + 1}", CS(x, 0)));
+    }
+    if (isSigPhase(sig, a, b)) {
+        string sa = CS(a, mul);
+        string sb = CS(b, 0);
+        return generateCacheCode(sig, subst("\\frac{$0 \\bmod $1}{$1}", sa, sb));
+    }
+    faustassert(isSigMix(sig, c, a, b));
+    string w = subst("\\left(1 - $0\\right)", CS(c, sub));
+    string p = subst("$0 $1 $2", w, times, CS(a, mul));
+    string sc = CS(c, mul);
+    string sb = CS(b, mul);
+    string q  = subst("$0 $1 $2", sc, times, sb);
+    return generateCacheCode(sig, paren(add, subst("$0 + $1", p, q)));
+}
+
+/**
+ * Sum(t0, ..., tn) : t0 + t1 - t2 ..., a negated term subtracted.
+ */
+string DocCompiler::generateSum(Tree sig, const tvec& terms, int priority)
+{
+    int    add = gBinOpLateqTable[kAdd]->fPriority;
+    int    sub = gBinOpLateqTable[kSub]->fPriority;
+    string acc;
+    for (Tree t : terms) {
+        Tree u;
+        if (acc.empty()) {
+            acc = CS(t, add);
+        } else if (isSigNeg(t, u)) {
+            string su = CS(u, sub + 1);
+            acc       = subst("$0 - $1", acc, su);
+        } else {
+            string st = CS(t, add);
+            acc       = subst("$0 + $1", acc, st);
+        }
+    }
+    return generateCacheCode(sig, (add < priority) ? subst(" \\left($0\\right) ", acc) : acc);
+}
+
+/**
+ * Prod(f0, ..., fn) : f0 f1 ... fn.
+ */
+string DocCompiler::generateProd(Tree sig, const tvec& factors, int priority)
+{
+    int    mul   = gBinOpLateqTable[kMul]->fPriority;
+    string times = gBinOpLateqTable[kMul]->fName;
+    string acc;
+    for (Tree f : factors) {
+        string sf = CS(f, mul);
+        acc       = acc.empty() ? sf : subst("$0 $1 $2", acc, times, sf);
+    }
+    return generateCacheCode(sig, (mul < priority) ? subst(" \\left($0\\right) ", acc) : acc);
+}
+
+/**
+ * FIR[x, c0, c1, ...] : c0 x(t) + c1 x(t-1) + ...
+ */
+string DocCompiler::generateFIR(Tree sig, const tvec& fir, int priority)
+{
+    int    add   = gBinOpLateqTable[kAdd]->fPriority;
+    int    mul   = gBinOpLateqTable[kMul]->fPriority;
+    string times = gBinOpLateqTable[kMul]->fName;
+    string sx    = CS(fir[0], 0);
+    string acc;
+    for (size_t k = 1; k < fir.size(); k++) {
+        if (isZero(fir[k])) {
+            continue;
+        }
+        string tap  = (k == 1) ? sx : subst("\\left($0\\right)(t-$1)", sx, T(int(k) - 1));
+        string c    = CS(fir[k], mul);
+        string term = subst("$0 $1 $2", c, times, tap);
+        acc         = acc.empty() ? term : subst("$0 + $1", acc, term);
+    }
+    return generateCacheCode(sig, (add < priority) ? subst(" \\left($0\\right) ", acc) : acc);
+}
+
+/**
+ * IIR[x, c1, ...] : y(t) = x(t) + c1 y(t-1) + ..., written as its recursive definition
+ * with a fresh name for y
+ */
+string DocCompiler::generateIIR(Tree sig, const tvec& iir, int priority)
+{
+    int    add   = gBinOpLateqTable[kAdd]->fPriority;
+    int    mul   = gBinOpLateqTable[kMul]->fPriority;
+    string times = gBinOpLateqTable[kMul]->fName;
+    string y     = subst("y_{$0}", T(int(sig->serial())));
+    string acc   = CS(iir[0], add);
+    for (size_t k = 1; k < iir.size(); k++) {
+        if (isZero(iir[k])) {
+            continue;
+        }
+        string c = CS(iir[k], mul);
+        acc      = subst("$0 + $1 $2 $3(t-$4)", acc, c, times, y, T(int(k)));
+    }
+    return generateCacheCode(sig, subst("$0 \\;\\mathrm{where}\\; $1(t) = $2", y, y, acc));
+}
+
 string DocCompiler::generateBinOp(Tree sig, int opcode, Tree arg1, Tree arg2, int priority)
 {
     string s;
@@ -497,9 +665,13 @@ string DocCompiler::generateBinOp(Tree sig, int opcode, Tree arg1, Tree arg2, in
 
     /* LaTeX frac{}{} handling VS general case. */
     if ((opcode == kDiv) && (!intOpDetected)) {
-        s = subst("$0\\frac{$1}{$2}$3", lpar, CS(arg1, 0), CS(arg2, 0), rpar);
+        string s1 = CS(arg1, 0);
+        string s2 = CS(arg2, 0);
+        s         = subst("$0\\frac{$1}{$2}$3", lpar, s1, s2, rpar);
     } else {
-        s = subst("$0$1 $2 $3$4", lpar, CS(arg1, thisPriority), op, CS(arg2, thisPriority), rpar);
+        string s1 = CS(arg1, thisPriority);
+        string s2 = CS(arg2, thisPriority);
+        s         = subst("$0$1 $2 $3$4", lpar, s1, op, s2, rpar);
     }
 
     //	if (opcode == kMul) {
@@ -861,7 +1033,9 @@ string DocCompiler::generateDocWriteTbl(Tree /*tbl*/, Tree size, Tree isig, Tree
     ltqRWTableDef += "\\left\\{\\begin{array}{ll}\n";
     ltqRWTableDef += subst("$0 & \\mbox{if \\,} t < 0 \\mbox{\\, and \\,}  i \\in [0,$1] \\\\\n",
                            replaceTimeBy(init, 'i'), T(n - 1));
-    ltqRWTableDef += subst("$0 & \\mbox{if \\,} i = $1 \\\\\n", CS(wsig, 0), CS(widx, 0));
+    string wcode = CS(wsig, 0);
+    string icode = CS(widx, 0);
+    ltqRWTableDef += subst("$0 & \\mbox{if \\,} i = $1 \\\\\n", wcode, icode);
     ltqRWTableDef += subst("$0(t\\!-\\!1)[i] & \\mbox{otherwise} \\\\\n", vname);
     ltqRWTableDef += "\\end{array}\\right.";
 
@@ -1030,7 +1204,7 @@ string DocCompiler::generateSelect2(Tree sig, Tree sel, Tree s1, Tree s2, int pr
  */
 string DocCompiler::generateXtended(Tree sig, int priority)
 {
-    xtended*       p = (xtended*)getUserData(sig);
+    xtendedCodegen* p = static_cast<xtendedCodegen*>((xtended*)getUserData(sig));
     vector<string> args;
     vector<Type>   types;
 

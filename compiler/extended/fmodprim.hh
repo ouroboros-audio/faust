@@ -23,37 +23,17 @@
 
 #include "Text.hh"
 #include "floats.hh"
-#include "xtended.hh"
+#include "xtendedCodegen.hh"
+#include "global.hh"
 
-class FmodPrim : public xtended {
+class FmodPrim : public xtendedCodegen {
    public:
-    FmodPrim() : xtended("fmod") {}
+    FmodPrim() : xtendedCodegen("fmod") {}
 
     virtual unsigned int arity() override { return 2; }
 
     virtual bool needCache() override { return true; }
 
-    virtual ::Type inferSigType(ConstTypes args) override
-    {
-        faustassert(args.size() == arity());
-
-        interval i = args[0]->getInterval();
-        interval j = args[1]->getInterval();
-        if (j.isValid() && gGlobal->gMathExceptions && j.hasZero()) {
-            std::stringstream error;
-            error << "WARNING : potential division by zero in fmod(" << i << ", " << j << ")"
-                  << std::endl;
-            gWarningMessages.push_back(error.str());
-        }
-
-        return castInterval(floatCast(args[0] | args[1]), gAlgebra.Mod(i, j));
-    }
-
-    virtual int inferSigOrder(const std::vector<int>& args) override
-    {
-        faustassert(args.size() == arity());
-        return std::max(args[0], args[1]);
-    }
 
     virtual Tree computeSigOutput(const std::vector<Tree>& args) override
     {
@@ -67,13 +47,10 @@ class FmodPrim : public xtended {
         } else if (isNum(args[0], n) && isNum(args[1], m)) {
             return tree(fmod(double(n), double(m)));
         } else {
-            if (gGlobal->gMathApprox) {
-                // res = x - (y * T(int(x / y)))
-                return sigSub(args[0],
-                              sigMul(args[1], sigFloatCast(sigIntCast(sigDiv(args[0], args[1])))));
-            } else {
-                return tree(symbol(), args[0], args[1]);
-            }
+            // fmod stays a node under -mapp too : the normal form and the analysis read it as
+            // fmod, and the computing form writes its approximation outside the cone of the
+            // decisions only (computeForm.cpp, approxRemainder)
+            return tree(symbol(), args[0], args[1]);
         }
     }
 
@@ -83,6 +60,17 @@ class FmodPrim : public xtended {
         faustassert(args.size() == arity());
         faustassert(types.size() == arity());
 
+        // C and C++ : fmod without its call for a in [0, 2 * w), exactly (faustfmod, written
+        // with the min and max helpers) ; the other backends keep their fmod
+        if ((result->nature() == kReal) && ((gGlobal->gOutputLang == "cpp") || (gGlobal->gOutputLang == "c")) &&
+            (gGlobal->gFloatSize >= 1) && (gGlobal->gFloatSize <= 3)) {
+            Values cargs;
+            cargs.push_back(promote2real(types[0]->nature(), *args.begin()));
+            cargs.push_back(promote2real(types[1]->nature(), *std::next(args.begin(), 1)));
+            std::vector<Typed::VarType> atypes = {itfloat(), itfloat()};
+            fNeedFmodHelpers                   = true;
+            return container->pushFunction(subst("faustfmod$0", isuffix()), itfloat(), atypes, cargs);
+        }
         return generateFun(container, subst("fmod$0", isuffix()), args, result, types);
     }
 
@@ -92,6 +80,10 @@ class FmodPrim : public xtended {
         faustassert(args.size() == arity());
         faustassert(types.size() == arity());
 
+        if ((gGlobal->gFloatSize >= 1) && (gGlobal->gFloatSize <= 3)) {
+            fNeedFmodHelpers = true;
+            return subst("faustfmod$2($0,$1)", args[0], args[1], isuffix());
+        }
         return subst("fmod$2($0,$1)", args[0], args[1], isuffix());
     }
 
@@ -102,12 +94,6 @@ class FmodPrim : public xtended {
         faustassert(types.size() == arity());
 
         return subst("$0\\pmod{$1}", args[0], args[1]);
-    }
-
-    Tree diff(const std::vector<Tree>& args) override
-    {
-        // (f % g)' = f' - g' * floor(f / g), sin(pi * f / g) != 0
-        return sigSub(args[2], sigMul(args[3], sigFloor(sigDiv(args[0], args[1]))));
     }
 
     double compute(const std::vector<Node>& args) override

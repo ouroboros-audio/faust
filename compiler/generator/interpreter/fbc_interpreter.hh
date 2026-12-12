@@ -36,9 +36,28 @@
 #include "fbc_executor.hh"
 #include "interpreter_bytecode.hh"
 
+// Two's-complement wrapping integer arithmetic: signed overflow is UB in the
+// host C++, so the VM's int add/sub/mul run on unsigned (defined modulo
+// 2^32) and convert back — the semantics the generated code contract
+// (integer noise LCG included) requires.
+static inline int wrapAddInt(int a, int b)
+{
+    return (int)((unsigned int)a + (unsigned int)b);
+}
+static inline int wrapSubInt(int a, int b)
+{
+    return (int)((unsigned int)a - (unsigned int)b);
+}
+static inline int wrapMultInt(int a, int b)
+{
+    return (int)((unsigned int)a * (unsigned int)b);
+}
+
 // #define INTERP_MIR_BUILD 1
 // #define INTERP_LLVM_BUILD 1
 // #define INTERP_TEMPLATE_BUILD 1
+// #define INTERP_FPB_BUILD 1
+// #define INTERP_YDSP_BUILD 1
 
 /*
  Interpreter using 'computed goto' technique:
@@ -81,7 +100,7 @@ class FBCInterpreter : public FBCExecutor<REAL> {
         ReflectFunction fReflect;
         ModifyFunction  fModify;
 
-#if defined(TARGET_OS_IPHONE) || defined(WIN32)
+#if defined(TARGET_OS_IPHONE) || defined(_WIN32)
         ZoneParam(ReflectFunction reflect = nullptr, ModifyFunction modify = nullptr)
             : fReflect(reflect), fModify(modify)
         {
@@ -268,7 +287,9 @@ class FBCInterpreter : public FBCExecutor<REAL> {
 
     inline REAL checkCastIntOverflow(InstructionIT it, REAL val)
     {
-        if (val > std::numeric_limits<int>::max() || val < std::numeric_limits<int>::min()) {
+        // -REAL(INT_MIN) is 2^31, exact in float: INT_MAX itself would round to it
+        if (val >= -REAL(std::numeric_limits<int>::min()) ||
+            val < REAL(std::numeric_limits<int>::min())) {
             if (TRACE >= 3) {
                 fRealStats[CAST_INT_OVERFLOW]++;
             }
@@ -782,27 +803,24 @@ class FBCInterpreter : public FBCExecutor<REAL> {
                 faustassert(this->fSoundTable.find((*it)->fName) != this->fSoundTable.end());
                 Soundfile* sf = this->fSoundTable[(*it)->fName];
                 faustassert(sf);
-                int  field_index = popInt();
-                int  part        = popInt();
-                int* field       = nullptr;
-                switch (field_index) {
-                    case Soundfile::kLength: {
-                        field = sf->fLength;
+                // The field index is kept in offset1
+                switch ((*it)->fOffset1) {
+                    case Soundfile::kLength:
+                        pushInt(sf->fLength[popInt()]);
                         break;
-                    }
-                    case Soundfile::kSR: {
-                        field = sf->fSR;
+                    case Soundfile::kSR:
+                        pushInt(sf->fSR[popInt()]);
                         break;
-                    }
-                    case Soundfile::kOffset: {
-                        field = sf->fOffset;
+                    case Soundfile::kOffset:
+                        pushInt(sf->fOffset[popInt()]);
                         break;
-                    }
+                    case Soundfile::kChannels:
+                        pushInt(sf->fChannels);
+                        break;
                     default:
                         faustassert(false);
                         break;
                 }
-                pushInt(field[part]);
                 dispatchNextScal();
             }
 
@@ -810,8 +828,6 @@ class FBCInterpreter : public FBCExecutor<REAL> {
                 faustassert(this->fSoundTable.find((*it)->fName) != this->fSoundTable.end());
                 Soundfile* sf = this->fSoundTable[(*it)->fName];
                 faustassert(sf);
-                // field_index (unused)
-                popInt();
                 int   chan   = popInt();
                 int   offset = popInt();
                 REAL* buffer = reinterpret_cast<REAL**>(sf->fBuffers)[chan];
@@ -1072,7 +1088,7 @@ class FBCInterpreter : public FBCExecutor<REAL> {
                     }
                     pushInt(res);
                 } else {
-                    pushInt(v1 + v2);
+                    pushInt(wrapAddInt(v1, v2));
                 }
                 dispatchNextScal();
             }
@@ -1094,7 +1110,7 @@ class FBCInterpreter : public FBCExecutor<REAL> {
                     }
                     pushInt(res);
                 } else {
-                    pushInt(v1 - v2);
+                    pushInt(wrapSubInt(v1, v2));
                 }
                 dispatchNextScal();
             }
@@ -1116,7 +1132,7 @@ class FBCInterpreter : public FBCExecutor<REAL> {
                     }
                     pushInt(res);
                 } else {
-                    pushInt(v1 * v2);
+                    pushInt(wrapMultInt(v1, v2));
                 }
                 dispatchNextScal();
             }
@@ -1319,7 +1335,7 @@ class FBCInterpreter : public FBCExecutor<REAL> {
             }
 
             case FBCInstruction::kAddIntHeap: {
-                pushInt(fIntHeap[(*it)->fOffset1] + fIntHeap[(*it)->fOffset2]);
+                pushInt(wrapAddInt(fIntHeap[(*it)->fOffset1], fIntHeap[(*it)->fOffset2]));
                 dispatchNextScal();
             }
 
@@ -1329,7 +1345,7 @@ class FBCInterpreter : public FBCExecutor<REAL> {
             }
 
             case FBCInstruction::kSubIntHeap: {
-                pushInt(fIntHeap[(*it)->fOffset1] - fIntHeap[(*it)->fOffset2]);
+                pushInt(wrapSubInt(fIntHeap[(*it)->fOffset1], fIntHeap[(*it)->fOffset2]));
                 dispatchNextScal();
             }
 
@@ -1339,7 +1355,7 @@ class FBCInterpreter : public FBCExecutor<REAL> {
             }
 
             case FBCInstruction::kMultIntHeap: {
-                pushInt(fIntHeap[(*it)->fOffset1] * fIntHeap[(*it)->fOffset2]);
+                pushInt(wrapMultInt(fIntHeap[(*it)->fOffset1], fIntHeap[(*it)->fOffset2]));
                 dispatchNextScal();
             }
 
@@ -1485,7 +1501,7 @@ class FBCInterpreter : public FBCExecutor<REAL> {
 
             case FBCInstruction::kAddIntStack: {
                 int v1 = popInt();
-                pushInt(fIntHeap[(*it)->fOffset1] + v1);
+                pushInt(wrapAddInt(fIntHeap[(*it)->fOffset1], v1));
                 dispatchNextScal();
             }
 
@@ -1497,7 +1513,7 @@ class FBCInterpreter : public FBCExecutor<REAL> {
 
             case FBCInstruction::kSubIntStack: {
                 int v1 = popInt();
-                pushInt(fIntHeap[(*it)->fOffset1] - v1);
+                pushInt(wrapSubInt(fIntHeap[(*it)->fOffset1], v1));
                 dispatchNextScal();
             }
 
@@ -1509,7 +1525,7 @@ class FBCInterpreter : public FBCExecutor<REAL> {
 
             case FBCInstruction::kMultIntStack: {
                 int v1 = popInt();
-                pushInt(fIntHeap[(*it)->fOffset1] * v1);
+                pushInt(wrapMultInt(fIntHeap[(*it)->fOffset1], v1));
                 dispatchNextScal();
             }
 
@@ -1673,7 +1689,7 @@ class FBCInterpreter : public FBCExecutor<REAL> {
 
             case FBCInstruction::kAddIntStackValue: {
                 int v1 = popInt();
-                pushInt((*it)->fIntValue + v1);
+                pushInt(wrapAddInt((*it)->fIntValue, v1));
                 dispatchNextScal();
             }
 
@@ -1685,7 +1701,7 @@ class FBCInterpreter : public FBCExecutor<REAL> {
 
             case FBCInstruction::kSubIntStackValue: {
                 int v1 = popInt();
-                pushInt((*it)->fIntValue - v1);
+                pushInt(wrapSubInt((*it)->fIntValue, v1));
                 dispatchNextScal();
             }
 
@@ -1697,7 +1713,7 @@ class FBCInterpreter : public FBCExecutor<REAL> {
 
             case FBCInstruction::kMultIntStackValue: {
                 int v1 = popInt();
-                pushInt((*it)->fIntValue * v1);
+                pushInt(wrapMultInt((*it)->fIntValue, v1));
                 dispatchNextScal();
             }
 
@@ -1859,7 +1875,7 @@ class FBCInterpreter : public FBCExecutor<REAL> {
             }
 
             case FBCInstruction::kAddIntValue: {
-                pushInt((*it)->fIntValue + fIntHeap[(*it)->fOffset1]);
+                pushInt(wrapAddInt((*it)->fIntValue, fIntHeap[(*it)->fOffset1]));
                 dispatchNextScal();
             }
 
@@ -1869,7 +1885,7 @@ class FBCInterpreter : public FBCExecutor<REAL> {
             }
 
             case FBCInstruction::kSubIntValue: {
-                pushInt((*it)->fIntValue - fIntHeap[(*it)->fOffset1]);
+                pushInt(wrapSubInt((*it)->fIntValue, fIntHeap[(*it)->fOffset1]));
                 dispatchNextScal();
             }
 
@@ -1879,7 +1895,7 @@ class FBCInterpreter : public FBCExecutor<REAL> {
             }
 
             case FBCInstruction::kMultIntValue: {
-                pushInt((*it)->fIntValue * fIntHeap[(*it)->fOffset1]);
+                pushInt(wrapMultInt((*it)->fIntValue, fIntHeap[(*it)->fOffset1]));
                 dispatchNextScal();
             }
 
@@ -2020,7 +2036,7 @@ class FBCInterpreter : public FBCExecutor<REAL> {
             }
 
             case FBCInstruction::kSubIntValueInvert: {
-                pushInt(fIntHeap[(*it)->fOffset1] - (*it)->fIntValue);
+                pushInt(wrapSubInt(fIntHeap[(*it)->fOffset1], (*it)->fIntValue));
                 dispatchNextScal();
             }
 
@@ -2921,27 +2937,24 @@ class FBCInterpreter : public FBCExecutor<REAL> {
         faustassert(this->fSoundTable.find((*it)->fName) != this->fSoundTable.end());
         Soundfile* sf = this->fSoundTable[(*it)->fName];
         faustassert(sf);
-        int  field_index = popInt();
-        int  part        = popInt();
-        int* field       = nullptr;
-        switch (field_index) {
-            case Soundfile::kLength: {
-                field = sf->fLength;
+        // The field index is kept in offset1
+        switch ((*it)->fOffset1) {
+            case Soundfile::kLength:
+                pushInt(sf->fLength[popInt()]);
                 break;
-            }
-            case Soundfile::kSR: {
-                field = sf->fSR;
+            case Soundfile::kSR:
+                pushInt(sf->fSR[popInt()]);
                 break;
-            }
-            case Soundfile::kOffset: {
-                field = sf->fOffset;
+            case Soundfile::kOffset:
+                pushInt(sf->fOffset[popInt()]);
                 break;
-            }
+            case Soundfile::kChannels:
+                pushInt(sf->fChannels);
+                break;
             default:
                 faustassert(false);
                 break;
         }
-        pushInt(field[part]);
         dispatchNextScal();
     }
 
@@ -2949,8 +2962,6 @@ class FBCInterpreter : public FBCExecutor<REAL> {
         faustassert(this->fSoundTable.find((*it)->fName) != this->fSoundTable.end());
         Soundfile* sf = this->fSoundTable[(*it)->fName];
         faustassert(sf);
-        // field_index (unused)
-        popInt();
         int   chan   = popInt();
         int   offset = popInt();
         REAL* buffer = reinterpret_cast<REAL**>(sf->fBuffers)[chan];
@@ -3209,7 +3220,7 @@ class FBCInterpreter : public FBCExecutor<REAL> {
             }
             pushInt(res);
         } else {
-            pushInt(v1 + v2);
+            pushInt(wrapAddInt(v1, v2));
         }
         dispatchNextScal();
     }
@@ -3231,7 +3242,7 @@ class FBCInterpreter : public FBCExecutor<REAL> {
             }
             pushInt(res);
         } else {
-            pushInt(v1 - v2);
+            pushInt(wrapSubInt(v1, v2));
         }
         dispatchNextScal();
     }
@@ -3253,7 +3264,7 @@ class FBCInterpreter : public FBCExecutor<REAL> {
             }
             pushInt(res);
         } else {
-            pushInt(v1 * v2);
+            pushInt(wrapMultInt(v1, v2));
         }
         dispatchNextScal();
     }
@@ -3451,7 +3462,7 @@ class FBCInterpreter : public FBCExecutor<REAL> {
     }
 
     do_kAddIntHeap: {
-        pushInt(fIntHeap[(*it)->fOffset1] + fIntHeap[(*it)->fOffset2]);
+        pushInt(wrapAddInt(fIntHeap[(*it)->fOffset1], fIntHeap[(*it)->fOffset2]));
         dispatchNextScal();
     }
 
@@ -3461,7 +3472,7 @@ class FBCInterpreter : public FBCExecutor<REAL> {
     }
 
     do_kSubIntHeap: {
-        pushInt(fIntHeap[(*it)->fOffset1] - fIntHeap[(*it)->fOffset2]);
+        pushInt(wrapSubInt(fIntHeap[(*it)->fOffset1], fIntHeap[(*it)->fOffset2]));
         dispatchNextScal();
     }
 
@@ -3471,7 +3482,7 @@ class FBCInterpreter : public FBCExecutor<REAL> {
     }
 
     do_kMultIntHeap: {
-        pushInt(fIntHeap[(*it)->fOffset1] * fIntHeap[(*it)->fOffset2]);
+        pushInt(wrapMultInt(fIntHeap[(*it)->fOffset1], fIntHeap[(*it)->fOffset2]));
         dispatchNextScal();
     }
 
@@ -3613,7 +3624,7 @@ class FBCInterpreter : public FBCExecutor<REAL> {
 
     do_kAddIntStack: {
         int v1 = popInt();
-        pushInt(fIntHeap[(*it)->fOffset1] + v1);
+        pushInt(wrapAddInt(fIntHeap[(*it)->fOffset1], v1));
         dispatchNextScal();
     }
 
@@ -3625,7 +3636,7 @@ class FBCInterpreter : public FBCExecutor<REAL> {
 
     do_kSubIntStack: {
         int v1 = popInt();
-        pushInt(fIntHeap[(*it)->fOffset1] - v1);
+        pushInt(wrapSubInt(fIntHeap[(*it)->fOffset1], v1));
         dispatchNextScal();
     }
 
@@ -3637,7 +3648,7 @@ class FBCInterpreter : public FBCExecutor<REAL> {
 
     do_kMultIntStack: {
         int v1 = popInt();
-        pushInt(fIntHeap[(*it)->fOffset1] * v1);
+        pushInt(wrapMultInt(fIntHeap[(*it)->fOffset1], v1));
         dispatchNextScal();
     }
 
@@ -3802,7 +3813,7 @@ class FBCInterpreter : public FBCExecutor<REAL> {
 
     do_kAddIntStackValue: {
         int v1 = popInt();
-        pushInt((*it)->fIntValue + v1);
+        pushInt(wrapAddInt((*it)->fIntValue, v1));
         dispatchNextScal();
     }
 
@@ -3814,7 +3825,7 @@ class FBCInterpreter : public FBCExecutor<REAL> {
 
     do_kSubIntStackValue: {
         int v1 = popInt();
-        pushInt((*it)->fIntValue - v1);
+        pushInt(wrapSubInt((*it)->fIntValue, v1));
         dispatchNextScal();
     }
 
@@ -3826,7 +3837,7 @@ class FBCInterpreter : public FBCExecutor<REAL> {
 
     do_kMultIntStackValue: {
         int v1 = popInt();
-        pushInt((*it)->fIntValue * v1);
+        pushInt(wrapMultInt((*it)->fIntValue, v1));
         dispatchNextScal();
     }
 
@@ -3988,7 +3999,7 @@ class FBCInterpreter : public FBCExecutor<REAL> {
     }
 
     do_kAddIntValue: {
-        pushInt((*it)->fIntValue + fIntHeap[(*it)->fOffset1]);
+        pushInt(wrapAddInt((*it)->fIntValue, fIntHeap[(*it)->fOffset1]));
         dispatchNextScal();
     }
 
@@ -3998,7 +4009,7 @@ class FBCInterpreter : public FBCExecutor<REAL> {
     }
 
     do_kSubIntValue: {
-        pushInt((*it)->fIntValue - fIntHeap[(*it)->fOffset1]);
+        pushInt(wrapSubInt((*it)->fIntValue, fIntHeap[(*it)->fOffset1]));
         dispatchNextScal();
     }
 
@@ -4008,7 +4019,7 @@ class FBCInterpreter : public FBCExecutor<REAL> {
     }
 
     do_kMultIntValue: {
-        pushInt((*it)->fIntValue * fIntHeap[(*it)->fOffset1]);
+        pushInt(wrapMultInt((*it)->fIntValue, fIntHeap[(*it)->fOffset1]));
         dispatchNextScal();
     }
 
@@ -4149,7 +4160,7 @@ class FBCInterpreter : public FBCExecutor<REAL> {
     }
 
     do_kSubIntValueInvert: {
-        pushInt(fIntHeap[(*it)->fOffset1] - (*it)->fIntValue);
+        pushInt(wrapSubInt(fIntHeap[(*it)->fOffset1], (*it)->fIntValue));
         dispatchNextScal();
     }
 

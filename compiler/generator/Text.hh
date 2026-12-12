@@ -70,17 +70,39 @@ void        printlines(int n, std::list<std::string>& lines, std::ostream& fout,
                        const std::string& sep = "");
 std::string rmWhiteSpaces(const std::string& s);
 
+// How a target language spells +inf, -inf and NaN
+struct NonFiniteNames {
+    const char* fPosInf;
+    const char* fNegInf;
+    const char* fNaN;
+};
+
+// The C macros of <math.h>: -INFINITY keeps the sign of -inf, which a value printed as
+// INFINITY loses, and NAN replaces the "nan" of printf
+inline const NonFiniteNames gCNonFiniteNames = {"INFINITY", "-INFINITY", "NAN"};
+
+template <typename REAL>
+inline std::string checkNonFinite(REAL val, const NonFiniteNames& names = gCNonFiniteNames)
+{
+    if (std::isnan(val)) {
+        return names.fNaN;
+    }
+    if (std::isinf(val)) {
+        return (val < 0) ? names.fNegInf : names.fPosInf;
+    }
+    return T(val);
+}
 inline std::string checkFloat(float val)
 {
-    return (std::isinf(val)) ? "INFINITY" : T(val);
+    return checkNonFinite(val);
 }
 inline std::string checkDouble(double val)
 {
-    return (std::isinf(val)) ? "INFINITY" : T(val);
+    return checkNonFinite(val);
 }
 inline std::string checkQuad(long double val)
 {
-    return (std::isinf(val)) ? "INFINITY" : T(val);
+    return checkNonFinite(val);
 }
 std::string checkReal(double val);
 
@@ -98,6 +120,16 @@ inline bool checkMax(const std::string& str)
 {
     return ((str == "max") || (str == "max_i") || (str == "max_f") || (str == "max_") ||
             (str == "max_l") || (str == "max_fx"));
+}
+
+// the helpers of the real max, min and fmod of C and C++, and the inline versions of the
+// mathematical functions (xtendedCodegen::printMinMaxHelpers) : defined before the classes, never
+// declared again
+inline bool isFaustMinMaxHelper(const std::string& str)
+{
+    return (str.rfind("faustmax", 0) == 0) || (str.rfind("faustmin", 0) == 0) || (str.rfind("faustfmod", 0) == 0) ||
+           (str.rfind("faustdiff", 0) == 0) || (str.rfind("faustsin", 0) == 0) || (str.rfind("faustcos", 0) == 0) ||
+           (str.rfind("fausttanh", 0) == 0);
 }
 
 inline bool checkMinMax(const std::string& str)
@@ -162,6 +194,16 @@ inline std::string pathToContent(const std::string& path)
     file.seekg(0, file.end);
     int size = int(file.tellg());
     file.seekg(0, file.beg);
+
+    // A file that cannot be opened (or is empty) reports size -1 (or 0): the
+    // code below would then allocate 'new char[0]' and write buffer[-1],
+    // corrupting the heap. This happens in practice for every string-based
+    // factory: generateJSON() falls back to pathToContent(gMasterDocument)
+    // because the parser cleared gInputString, and gMasterDocument holds the
+    // factory name, which is not an existing file.
+    if (size <= 0) {
+        return "";
+    }
 
     // And allocate buffer to that a single line can be read...
     char* buffer = new char[size + 1];
@@ -244,6 +286,28 @@ inline std::string flattenJSON(const std::string& src)
                 break;
             case '\'':
                 dst += "\\'";
+                break;
+            default:
+                dst += src[i];
+                break;
+        }
+    }
+    return dst;
+}
+
+// To be used for Python (NNX, Linen backends). The result is embedded in a
+// triple-quoted Python string passed to json.loads, so escape for the Python
+// string layer only: json.loads then receives the JSON exactly as generated.
+inline std::string flattenJSONforPython(const std::string& src)
+{
+    std::string dst;
+    for (size_t i = 0; i < src.size(); i++) {
+        switch (src[i]) {
+            case '"':
+                dst += "\\\"";
+                break;
+            case '\\':
+                dst += "\\\\";
                 break;
             default:
                 dst += src[i];

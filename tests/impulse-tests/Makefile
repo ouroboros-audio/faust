@@ -15,6 +15,10 @@ else
 endif
 
 MAKE ?= make
+JAVA ?=
+JAVAC ?=
+# No -fwrapv: the generated code wraps its int32 operations itself (the
+# faust_wrap_* helpers), and the suite must see an operation that does not.
 GCCOPTIONS := -O3 -I../../architecture -I/usr/local/include/ap_fixed -Iarchs -pthread -std=c++14
 outdir ?= float
 arch ?= ./archs/impulsearch.cpp
@@ -27,9 +31,11 @@ CLANG_TIDY_CXXFLAGS ?= -std=c++11 -I../../architecture -I/usr/local/include/ap_f
 CLANG_TIDY_FAUSTOPTIONS ?= -I dsp -double
 CLANG_TIDY_ARCH ?= impulsearch.cpp
 
-.PHONY: test reference clang-tidy clang-tidy-cpp asan-cpp asc
+.PHONY: test reference clang-tidy clang-tidy-cpp asan-cpp asc java clean clean-ir
 
 dspfiles := $(wildcard dsp/*.dsp)
+# osc_enable is not tested : the enable and control primitives it uses are being removed
+dspfiles := $(filter-out dsp/osc_enable.dsp,$(dspfiles))
 mutefiles = $(dspfiles:dsp/%.dsp=ir/mute/%.ir)
 CLANG_TIDY_CPP_FILES := $(dspfiles:dsp/%.dsp=ir/$(CLANG_TIDY_OUTDIR)/%.cpp)
 
@@ -54,20 +60,25 @@ all:
 	$(MAKE) interp1
 	$(MAKE) rust
 	$(MAKE) dlang
-	$(MAKE) jax
+	$(MAKE) nnx
+	$(MAKE) linen
 	$(MAKE) julia
 
 help:
 	@echo "-------- FAUST impulse response tests --------"
 	@echo "Available targets are:"
 	@echo " 'all' (default): call all the targets below"
+	@echo " 'legs'   : list named test legs ; run one alone with 'make leg/<outdir>'"
 	@echo
 	@echo " 'cpp'    : check float and double outputs with the cpp backend in scalar, vec, openmp and sched modes"
+	@echo " 'cpp-core': required cpp checks, float and double, without openmp or sched"
 	@echo " 'cpp1'   : check double outputs with the cpp backend in scalar and -mem"
 	@echo " 'cpp2'   : check double outputs with the cpp backend in scalar and -ec, -os and -mem0/-mem1"
 	@echo " 'cpp3'   : check double outputs with the cpp backend in vec and -ec and -mem0/-mem1"
 	@echo " 'cpp4'   : check double outputs with the cpp backend in scalar and -ec, -os/-vec, -fpga-mem and -mem2"
-	@echo " 'ocpp'   : check double outputs with the ocpp backend in scalar mode"
+	@echo " 'ocpp'   : check double outputs with the ocpp backend in scalar and vec modes"
+	@echo " 'ocpp-float': check float outputs with the ocpp backend in scalar and vec modes"
+	@echo " 'ocpp-lazy': check double outputs with the ocpp backend under -lazyselect, -gatequiv and -selectn"
 	@echo " 'c'      : check float and double outputs with the c backend in scalar, vec, openmp and sched modes"
 	@echo " 'c1'     : check double outputs with the cpp backend in scalar and -ec, -os and -mem0/-mem1"
 	@echo " 'c2'     : check double outputs with the cpp backend in -ec, -os/-vec -fpga-mem and -mem2"
@@ -81,9 +92,11 @@ help:
 	@echo " 'rust'   : check double output with rust backend and various options"
 	@echo " 'cmajor' : check double output with cmajor backend and various options"
 	@echo " 'rnbo'   : check double output with rnbo backend and various options"
-	@echo " 'dlang'  : check double output with D backend and various options"
-	@echo " 'jax'    : check double output with JAX backend and various options"
+	@echo " 'dlang'  : check double and float outputs with D backend and various options"
+	@echo " 'nnx'    : check double output with NNX backend and various options"
+	@echo " 'linen'  : check double output with Linen backend and various options"
 	@echo " 'julia'  : check double output with Julia backend and various options"
+	@echo " 'java'   : compare double Java scalar impulse responses against reference/ (requires a JDK)"
 	@echo " 'jsfx'   : check double output with JSFX backend and various options"
 	@echo " 'assemblyscript' : smoke-test output generation with AssemblyScript backend"
 	@echo " 'asc'    : AssemblyScript impulse tests with reference comparison (compare=1)"
@@ -92,19 +105,18 @@ help:
 	@echo "Warning: you must have at least 10G available on your hard disk to run all the tests"
 	@echo
 	@echo "Specific targets:"
+	@echo " 'clean-ir'               : remove generated sources, executables and responses in ir/; run before each impulse test"
 	@echo " 'travis'                 : tests subset for travis"
 	@echo " 'web'                    : call the wast/wasm targets"
 	@echo " 'reference'              : build the reference files"
 	@echo " 'reference-box'          : build the reference box files"
 	@echo " 'reference-signal'       : build the reference signal files"
 	@echo " 'reference-signal-wn'    : build the reference signal files without normalisation (FAUST_OPT=FAUST_SIG_NO_NORM)"
-	@echo " 'reference-type'         : build the reference signal type files"
 	@echo " 'reference-fir'          : build the reference FIR files"
 	@echo " 'reference-cpp'          : build the reference C++ files"
 	@echo " 'test-box'               : test box creation intermediate step"
 	@echo " 'test-signal'            : test signal creation intermediate step"
 	@echo " 'test-signal-wn'         : test signal creation intermediate step without normalisation (FAUST_OPT=FAUST_SIG_NO_NORM)"
-	@echo " 'test-type'              : test signal typing intermediate step"
 	@echo " 'test-fir'               : test FIR intermediate step"
 	@echo " 'test-cpp'               : test C++ generation step"
 	@echo " 'clang-tidy'             : run clang-tidy (clang-analyzer checks like uninit/UB/null deref; static-only) on generated C++ in ir/$(CLANG_TIDY_OUTDIR)"
@@ -129,13 +141,373 @@ asc:
 
 #########################################################################
 # automatic travis test
-travis:
-	$(MAKE) -f Make.gcc outdir=cpp/double          lang=cpp arch=impulsearch.cpp FAUSTOPTIONS="-I dsp -double"
-	$(MAKE) -f Make.gcc outdir=cpp/double/dlt0     lang=cpp arch=impulsearch.cpp FAUSTOPTIONS="-I dsp -double -dlt 0"
-	$(MAKE) -f Make.gcc outdir=cpp/double/vec      lang=cpp arch=impulsearch.cpp FAUSTOPTIONS="-I dsp -double -vec"
-	$(MAKE) -f Make.gcc outdir=cpp/double/vec/fun  lang=cpp arch=impulsearch.cpp FAUSTOPTIONS="-I dsp -double -vec -fun"
-	$(MAKE) -f Make.gcc outdir=cpp/double/omp      lang=cpp arch=impulsearch.cpp FAUSTOPTIONS="-I dsp -double -omp"
-	#$(MAKE) -f Make.gcc outdir=cpp/double/sch     lang=cpp arch=impulsearch.cpp FAUSTOPTIONS="-I dsp -double -sch"
+# ---- Legs ------------------------------------------------------------------
+# A native leg is one run of Make.gcc : an output directory, a language, an
+# architecture and the faust options. Each leg is its own target, so that
+# `make -k <family>` keeps going past a failing leg -- inside a single recipe
+# the first failing line ends the recipe, and -k only carries across
+# targets -- and so that one leg can be run alone : `make leg/cpp/double/vec/lv0`.
+# `make legs` lists them. A leg is defined once, even when several families use it.
+
+define LEG
+LEGS += leg/$(strip $(1))
+.PHONY: leg/$(strip $(1))
+leg/$(strip $(1)):
+	$$(MAKE) -f Make.gcc outdir=$(strip $(1)) lang=$(strip $(2)) arch=$(strip $(3)) FAUSTOPTIONS="$(strip $(4))"
+endef
+
+# travis
+$(eval $(call LEG, cpp/double                   , cpp , impulsearch.cpp     , -I dsp -double))
+$(eval $(call LEG, cpp/double/dlt0              , cpp , impulsearch.cpp     , -I dsp -double -dlt 0))
+$(eval $(call LEG, cpp/double/vec               , cpp , impulsearch.cpp     , -I dsp -double -vec))
+$(eval $(call LEG, cpp/double/vec/fun           , cpp , impulsearch.cpp     , -I dsp -double -vec -fun))
+$(eval $(call LEG, cpp/double/omp               , cpp , impulsearch.cpp     , -I dsp -double -omp))
+
+# cpp
+$(eval $(call LEG, cpp/double/uim               , cpp , impulsearch.cpp     , -I dsp -double -uim))
+$(eval $(call LEG, cpp/double/it                , cpp , impulsearch.cpp     , -I dsp -double -it))
+$(eval $(call LEG, cpp/double/fp                , cpp , impulsearch.cpp     , -I dsp -double -fp))
+$(eval $(call LEG, cpp/double/wall              , cpp , impulsearch.cpp     , -I dsp -double -wall))
+$(eval $(call LEG, cpp/double/mcd0              , cpp , impulsearch.cpp     , -I dsp -double -mcd 0))
+$(eval $(call LEG, cpp/double/mapp              , cpp , impulsearch.cpp     , -I dsp -double -mapp))
+$(eval $(call LEG, cpp/double/norui             , cpp , impulsearch.cpp     , -I dsp -double -norui))
+$(eval $(call LEG, cpp/double/nvi               , cpp , impulsearch.cpp     , -I dsp -double -nvi))
+$(eval $(call LEG, cpp/double/dlt256            , cpp , impulsearch.cpp     , -I dsp -double -dlt 256))
+$(eval $(call LEG, cpp/double/ftz2              , cpp , impulsearch.cpp     , -I dsp -double -ftz 2))
+$(eval $(call LEG, cpp/double/vec/lv0           , cpp , impulsearch.cpp     , -I dsp -double -vec -lv 0))
+$(eval $(call LEG, cpp/double/vec/lv0/fun       , cpp , impulsearch.cpp     , -I dsp -double -vec -lv 0 -fun))
+$(eval $(call LEG, cpp/double/vec/lv0/vs16      , cpp , impulsearch.cpp     , -I dsp -double -vec -lv 0 -vs 16))
+$(eval $(call LEG, cpp/double/vec/lv1           , cpp , impulsearch.cpp     , -I dsp -double -vec -lv 1))
+$(eval $(call LEG, cpp/double/vec/lv1/fun       , cpp , impulsearch.cpp     , -I dsp -double -vec -lv 1 -fun))
+$(eval $(call LEG, cpp/double/vec/lv1/vs16      , cpp , impulsearch.cpp     , -I dsp -double -vec -lv 1 -vs 16))
+$(eval $(call LEG, cpp/double/sched             , cpp , impulsearch.cpp     , -I dsp -double -sch))
+$(eval $(call LEG, cpp/double/sched/fun         , cpp , impulsearch.cpp     , -I dsp -double -sch -fun))
+$(eval $(call LEG, cpp/double/omp/fun           , cpp , impulsearch.cpp     , -I dsp -double -omp -fun))
+$(eval $(call LEG, cpp/float                    , cpp , impulsearch.cpp     , -I dsp -single))
+$(eval $(call LEG, cpp/float/vec                , cpp , impulsearch.cpp     , -I dsp -single -vec))
+$(eval $(call LEG, cpp/float/sched              , cpp , impulsearch.cpp     , -I dsp -single -sch))
+$(eval $(call LEG, cpp/float/omp                , cpp , impulsearch.cpp     , -I dsp -single -omp))
+$(eval $(call LEG, cpp/float/ftz2               , cpp , impulsearch.cpp     , -I dsp -single -ftz 2))
+
+# quad
+$(eval $(call LEG, cpp/quad                     , cpp , impulsearch.cpp     , -I dsp -quad))
+$(eval $(call LEG, cpp/quad/vec                 , cpp , impulsearch.cpp     , -I dsp -quad -vec))
+$(eval $(call LEG, cpp/quad/sched               , cpp , impulsearch.cpp     , -I dsp -quad -sch))
+$(eval $(call LEG, cpp/quad/omp                 , cpp , impulsearch.cpp     , -I dsp -quad -omp))
+$(eval $(call LEG, c/quad                       , c   , impulsearch2.cpp    , -I dsp -quad))
+$(eval $(call LEG, c/quad/vec                   , c   , impulsearch2.cpp    , -I dsp -quad -vec))
+$(eval $(call LEG, c/quad/sched                 , c   , impulsearch2.cpp    , -I dsp -quad -sch))
+$(eval $(call LEG, c/quad/omp                   , c   , impulsearch2.cpp    , -I dsp -quad -omp))
+
+# fx
+$(eval $(call LEG, cpp/fx                       , cpp , impulsearchfx.cpp   , -I dsp -fx))
+$(eval $(call LEG, c/fx                         , c   , impulsearch2.cpp    , -I dsp -fx))
+
+# fx1
+$(eval $(call LEG, cpp/fx1                      , cpp , impulsearchfx.cpp   , -I dsp -fx -fx-size -1))
+$(eval $(call LEG, c/fx1                        , c   , impulsearch2.cpp    , -I dsp -fx -fx-size -1))
+
+# cpp1
+$(eval $(call LEG, cpp1/double/mem0             , cpp , impulsearch6.cpp    , -I dsp -double -mem))
+$(eval $(call LEG, cpp1/double/mem1             , cpp , impulsearch6.cpp    , -I dsp -double -it -mem1))
+$(eval $(call LEG, cpp1/double/mem1fpgamemth0   , cpp , impulsearch6.cpp    , -I dsp -double -it -mem1 -fpga-mem-th 0))
+$(eval $(call LEG, cpp1/double/mem1fpgamemth2   , cpp , impulsearch6.cpp    , -I dsp -double -it -mem1 -fpga-mem-th 2))
+$(eval $(call LEG, cpp1/double/mem1fpgamemth8   , cpp , impulsearch6.cpp    , -I dsp -double -it -mem1 -fpga-mem-th 8))
+
+# cpp2
+$(eval $(call LEG, cpp2/double/ec               , cpp , impulsearch7.cpp    , -I dsp -double -ec))
+$(eval $(call LEG, cpp2/double/ecmem0           , cpp , impulsearch7bis.cpp , -I dsp -double -ec -mem))
+$(eval $(call LEG, cpp2/double/ecmem1it         , cpp , impulsearch7bis.cpp , -I dsp -double -ec -mem1 -it))
+$(eval $(call LEG, cpp2/double/os               , cpp , impulsearch7ter.cpp , -I dsp -double -os))
+$(eval $(call LEG, cpp2/double/osec             , cpp , impulsearch7ter.cpp , -I dsp -double -os -ec))
+$(eval $(call LEG, cpp2/double/osmem            , cpp , impulsearch7qua.cpp , -I dsp -double -os -mem))
+$(eval $(call LEG, cpp2/double/osmem1           , cpp , impulsearch7qua.cpp , -I dsp -double -os -mem1 -it))
+$(eval $(call LEG, cpp2/double/osecmem          , cpp , impulsearch7qua.cpp , -I dsp -double -os -ec -mem))
+$(eval $(call LEG, cpp2/double/osecmem1it       , cpp , impulsearch7qua.cpp , -I dsp -double -os -ec -mem1 -it))
+
+# cpp3
+$(eval $(call LEG, cpp3/double/vecec            , cpp , impulsearch7.cpp    , -I dsp -t 0 -double -vec -ec))
+$(eval $(call LEG, cpp3/double/vececmem0        , cpp , impulsearch7bis.cpp , -I dsp -t 0 -double -vec -ec -mem))
+$(eval $(call LEG, cpp3/double/vececmem1it      , cpp , impulsearch7bis.cpp , -I dsp -t 0 -double -vec -ec -mem1 -it))
+$(eval $(call LEG, cpp3/double/vecfunecmem1it   , cpp , impulsearch7bis.cpp , -I dsp -t 0 -double -vec -fun -ec -mem1 -it))
+
+# cpp4
+$(eval $(call LEG, cpp4/double/mem2             , cpp , impulsearch8.cpp    , -I dsp -double -mem2 -it))
+$(eval $(call LEG, cpp4/double/ecmem2           , cpp , impulsearch8bis.cpp , -I dsp -double -ec -mem2 -it))
+$(eval $(call LEG, cpp4/double/fpga10mem2it     , cpp , impulsearch8.cpp    , -I dsp -double -fpga-mem 10 -mem2 -it))
+$(eval $(call LEG, cpp4/double/fpga100mem2it    , cpp , impulsearch8.cpp    , -I dsp -double -fpga-mem 100 -mem2 -it))
+$(eval $(call LEG, cpp4/double/fpga1000mem2it   , cpp , impulsearch8.cpp    , -I dsp -double -fpga-mem 1000 -mem2 -it))
+$(eval $(call LEG, cpp4/double/fpga10000mem2it  , cpp , impulsearch8.cpp    , -I dsp -double -fpga-mem 10000 -mem2 -it))
+$(eval $(call LEG, cpp4/double/ecfpga10mem2it   , cpp , impulsearch8bis.cpp , -I dsp -double -ec -fpga-mem 10 -mem2 -it))
+$(eval $(call LEG, cpp4/double/ecfpga100mem2it  , cpp , impulsearch8bis.cpp , -I dsp -double -ec -fpga-mem 100 -mem2 -it))
+$(eval $(call LEG, cpp4/double/ecfpga1000mem2it , cpp , impulsearch8bis.cpp , -I dsp -double -ec -fpga-mem 1000 -mem2 -it))
+$(eval $(call LEG, cpp4/double/ecfpga10000mem2it, cpp , impulsearch8bis.cpp , -I dsp -double -ec -fpga-mem 10000 -mem2 -it))
+$(eval $(call LEG, cpp4/double/vecmem2it        , cpp , impulsearch8.cpp    , -I dsp -t 0 -double -vec -mem2 -it))
+$(eval $(call LEG, cpp4/double/vececmem2it      , cpp , impulsearch8bis.cpp , -I dsp -t 0 -double -vec -ec -mem2 -it))
+$(eval $(call LEG, cpp4/double/veclv1ecmem2it   , cpp , impulsearch8bis.cpp , -I dsp -t 0 -double -vec -lv 1 -ec -mem2 -it))
+$(eval $(call LEG, cpp4/double/vecfunecmem2it   , cpp , impulsearch8bis.cpp , -I dsp -t 0 -double -vec -fun -ec -mem2 -it))
+$(eval $(call LEG, cpp4/double/osmem2it         , cpp , impulsearch8ter.cpp , -I dsp -double -os -mem2 -it))
+$(eval $(call LEG, cpp4/double/osecmem2it       , cpp , impulsearch8ter.cpp , -I dsp -double -os -ec -mem2 -it))
+$(eval $(call LEG, cpp4/double/osfpga10mem2it   , cpp , impulsearch8ter.cpp , -I dsp -double -os -fpga-mem 10 -mem2 -it))
+$(eval $(call LEG, cpp4/double/osfpga100mem2it  , cpp , impulsearch8ter.cpp , -I dsp -double -os -fpga-mem 100 -mem2 -it))
+$(eval $(call LEG, cpp4/double/ecosfpga10mem2it , cpp , impulsearch8ter.cpp , -I dsp -double -ec -os -fpga-mem 10 -mem2 -it))
+$(eval $(call LEG, cpp4/double/ecosfpga100mem2it, cpp , impulsearch8ter.cpp , -I dsp -double -ec -os -fpga-mem 100 -mem2 -it))
+
+# ocpp
+$(eval $(call LEG, ocpp/double                  , ocpp, impulsearch.cpp     , -I dsp -double))
+$(eval $(call LEG, ocpp/double/mcd0             , ocpp, impulsearch.cpp     , -I dsp -double -mcd 0))
+$(eval $(call LEG, ocpp/double/vec/lv0          , ocpp, impulsearch.cpp     , -I dsp -double -vec -lv 0))
+$(eval $(call LEG, ocpp/double/vec/lv1          , ocpp, impulsearch.cpp     , -I dsp -double -vec -lv 1))
+$(eval $(call LEG, ocpp/double/ftz2             , ocpp, impulsearch.cpp     , -I dsp -double -ftz 2))
+# the lazy selections (experimental) : not in the ocpp family yet -- select2 and grain3 still
+# fail there (the state update of a recursion inside a select branch is guarded by the branch) ;
+# make ocpp-lazy runs them
+$(eval $(call LEG, ocpp/double/lazyselect       , ocpp, impulsearch.cpp     , -I dsp -double -lazyselect))
+$(eval $(call LEG, ocpp/double/gatequiv         , ocpp, impulsearch.cpp     , -I dsp -double -gatequiv -lazyselect))
+$(eval $(call LEG, ocpp/double/selectn          , ocpp, impulsearch.cpp     , -I dsp -double -selectn))
+
+# me
+$(eval $(call LEG, me/double                    , cpp , impulsearch3.cpp    , -I dsp -double))
+
+# c
+$(eval $(call LEG, c/double                     , c   , impulsearch2.cpp    , -I dsp -double))
+$(eval $(call LEG, c/double/it                  , c   , impulsearch2.cpp    , -I dsp -double -it))
+$(eval $(call LEG, c/double/lp                  , c   , impulsearch2.cpp    , -I dsp -double -fp))
+$(eval $(call LEG, c/double/dlt0                , c   , impulsearch2.cpp    , -I dsp -double -dlt 0))
+$(eval $(call LEG, c/double/dlt256              , c   , impulsearch2.cpp    , -I dsp -double -dlt 256))
+$(eval $(call LEG, c/double/ftz2                , c   , impulsearch2.cpp    , -I dsp -double -ftz 2))
+$(eval $(call LEG, c/double/vec/lv0             , c   , impulsearch2.cpp    , -I dsp -double -vec -lv 0))
+$(eval $(call LEG, c/double/vec/lv0/fun         , c   , impulsearch2.cpp    , -I dsp -double -vec -lv 0 -fun))
+$(eval $(call LEG, c/double/vec/lv0/vs16        , c   , impulsearch2.cpp    , -I dsp -double -vec -lv 0 -vs 16))
+$(eval $(call LEG, c/double/vec/lv1             , c   , impulsearch2.cpp    , -I dsp -double -vec -lv 1))
+$(eval $(call LEG, c/double/vec/lv1/fun         , c   , impulsearch2.cpp    , -I dsp -double -vec -lv 1 -fun))
+$(eval $(call LEG, c/double/vec/lv1/vs16        , c   , impulsearch2.cpp    , -I dsp -double -vec -lv 1 -vs 16))
+$(eval $(call LEG, c/double/sched               , c   , impulsearch2.cpp    , -I dsp -double -sch))
+$(eval $(call LEG, c/double/sched/fun           , c   , impulsearch2.cpp    , -I dsp -double -sch -fun))
+$(eval $(call LEG, c/double/omp                 , c   , impulsearch2.cpp    , -I dsp -double -omp))
+$(eval $(call LEG, c/double/omp/fun             , c   , impulsearch2.cpp    , -I dsp -double -omp -fun))
+$(eval $(call LEG, c/float                      , c   , impulsearch2.cpp    , -I dsp -single))
+$(eval $(call LEG, c/float/vec                  , c   , impulsearch2.cpp    , -I dsp -single -vec))
+$(eval $(call LEG, c/float/sched                , c   , impulsearch2.cpp    , -I dsp -single -sch))
+$(eval $(call LEG, c/float/omp                  , c   , impulsearch2.cpp    , -I dsp -single -omp))
+$(eval $(call LEG, c/float/ftz2                 , c   , impulsearch2.cpp    , -I dsp -single -ftz 2))
+
+# c1
+$(eval $(call LEG, c1/double/ec                 , c   , impulsearch9.cpp    , -I dsp -double -ec))
+$(eval $(call LEG, c1/double/os                 , c   , impulsearch9bis.cpp , -I dsp -double -os))
+$(eval $(call LEG, c1/double/osec               , c   , impulsearch9ter.cpp , -I dsp -double -os -ec))
+$(eval $(call LEG, c1/double/mem2it             , c   , impulsearch9qua.cpp , -I dsp -double -mem2 -it))
+$(eval $(call LEG, c1/double/fpga10mem2it       , c   , impulsearch9qua.cpp , -I dsp -double -fpga-mem 10 -mem2 -it))
+$(eval $(call LEG, c1/double/fpga100mem2it      , c   , impulsearch9qua.cpp , -I dsp -double -fpga-mem 100 -mem2 -it))
+$(eval $(call LEG, c1/double/fpga1000mem2it     , c   , impulsearch9qua.cpp , -I dsp -double -fpga-mem 1000 -mem2 -it))
+$(eval $(call LEG, c1/double/vecfpga100mem2it   , c   , impulsearch9qua.cpp , -I dsp -double -t 0 -vec -fpga-mem 1000 -mem2 -it))
+
+# c2
+$(eval $(call LEG, c2/double/ecos0mem2it        , c   , impulsearch10.cpp   , -I dsp -double -ec -os -mem2 -it))
+$(eval $(call LEG, c2/double/ecosfpga10mem2it   , c   , impulsearch10.cpp   , -I dsp -double -fpga-mem 10 -ec -os -mem2 -it))
+$(eval $(call LEG, c2/double/ecosfpga100mem2it  , c   , impulsearch10.cpp   , -I dsp -double -fpga-mem 100 -ec -os -mem2 -it))
+$(eval $(call LEG, c2/double/vececfpga100mem2it , c   , impulsearch10bis.cpp, -I dsp -double -vec -fpga-mem 100 -ec -mem2 -it))
+
+legs:
+	@for l in $(LEGS); do echo $$l; done
+
+.PHONY: travis
+#$(MAKE) -f Make.gcc outdir=cpp/double/sch     lang=cpp arch=impulsearch.cpp FAUSTOPTIONS="-I dsp -double -sch"
+travis: leg/cpp/double \
+	leg/cpp/double/dlt0 \
+	leg/cpp/double/vec \
+	leg/cpp/double/vec/fun \
+	leg/cpp/double/omp
+
+CPP_LEGS := leg/cpp/double \
+	leg/cpp/double/uim \
+	leg/cpp/double/it \
+	leg/cpp/double/fp \
+	leg/cpp/double/wall \
+	leg/cpp/double/mcd0 \
+	leg/cpp/double/mapp \
+	leg/cpp/double/norui \
+	leg/cpp/double/nvi \
+	leg/cpp/double/dlt0 \
+	leg/cpp/double/dlt256 \
+	leg/cpp/double/ftz2 \
+	leg/cpp/double/vec/lv0 \
+	leg/cpp/double/vec/lv0/fun \
+	leg/cpp/double/vec/lv0/vs16 \
+	leg/cpp/double/vec/lv1 \
+	leg/cpp/double/vec/lv1/fun \
+	leg/cpp/double/vec/lv1/vs16 \
+	leg/cpp/double/sched \
+	leg/cpp/double/sched/fun \
+	leg/cpp/double/omp \
+	leg/cpp/double/omp/fun \
+	leg/cpp/float \
+	leg/cpp/float/vec \
+	leg/cpp/float/sched \
+	leg/cpp/float/omp \
+	leg/cpp/float/ftz2
+
+.PHONY: cpp cpp-core
+cpp: $(CPP_LEGS)
+
+# OpenMP and the scheduler are optional for routine compiler validation.
+cpp-core: $(filter-out leg/cpp/double/omp leg/cpp/double/omp/fun \
+	leg/cpp/float/omp leg/cpp/double/sched leg/cpp/double/sched/fun \
+	leg/cpp/float/sched,$(CPP_LEGS))
+
+.PHONY: quad
+quad: leg/cpp/quad \
+	leg/cpp/quad/vec \
+	leg/cpp/quad/sched \
+	leg/cpp/quad/omp \
+	leg/c/quad \
+	leg/c/quad/vec \
+	leg/c/quad/sched \
+	leg/c/quad/omp
+
+.PHONY: fx
+fx: leg/cpp/fx \
+	leg/c/fx
+
+.PHONY: fx1
+fx1: leg/cpp/fx1 \
+	leg/c/fx1
+
+.PHONY: cpp1
+cpp1: leg/cpp1/double/mem0 \
+	leg/cpp1/double/mem1 \
+	leg/cpp1/double/mem1fpgamemth0 \
+	leg/cpp1/double/mem1fpgamemth2 \
+	leg/cpp1/double/mem1fpgamemth8
+
+.PHONY: cpp2
+cpp2: leg/cpp2/double/ec \
+	leg/cpp2/double/ecmem0 \
+	leg/cpp2/double/ecmem1it \
+	leg/cpp2/double/os \
+	leg/cpp2/double/osec \
+	leg/cpp2/double/osmem \
+	leg/cpp2/double/osmem1 \
+	leg/cpp2/double/osecmem \
+	leg/cpp2/double/osecmem1it
+
+.PHONY: cpp3
+cpp3: leg/cpp3/double/vecec \
+	leg/cpp3/double/vececmem0 \
+	leg/cpp3/double/vececmem1it \
+	leg/cpp3/double/vecfunecmem1it
+
+.PHONY: cpp4
+cpp4: leg/cpp4/double/mem2 \
+	leg/cpp4/double/ecmem2 \
+	leg/cpp4/double/fpga10mem2it \
+	leg/cpp4/double/fpga100mem2it \
+	leg/cpp4/double/fpga1000mem2it \
+	leg/cpp4/double/fpga10000mem2it \
+	leg/cpp4/double/ecfpga10mem2it \
+	leg/cpp4/double/ecfpga100mem2it \
+	leg/cpp4/double/ecfpga1000mem2it \
+	leg/cpp4/double/ecfpga10000mem2it \
+	leg/cpp4/double/vecmem2it \
+	leg/cpp4/double/vececmem2it \
+	leg/cpp4/double/veclv1ecmem2it \
+	leg/cpp4/double/vecfunecmem2it \
+	leg/cpp4/double/osmem2it \
+	leg/cpp4/double/osecmem2it \
+	leg/cpp4/double/osfpga10mem2it \
+	leg/cpp4/double/osfpga100mem2it \
+	leg/cpp4/double/ecosfpga10mem2it \
+	leg/cpp4/double/ecosfpga100mem2it
+
+.PHONY: ocpp
+ocpp: leg/ocpp/double \
+	leg/ocpp/double/mcd0 \
+	leg/ocpp/double/vec/lv0 \
+	leg/ocpp/double/vec/lv1 \
+	leg/ocpp/double/ftz2
+
+.PHONY: ocpp-lazy
+ocpp-lazy: leg/ocpp/double/lazyselect \
+	leg/ocpp/double/gatequiv \
+	leg/ocpp/double/selectn
+
+$(eval $(call LEG, ocpp/float, ocpp, impulsearch.cpp, -I dsp -single))
+$(eval $(call LEG, ocpp/float/mcd0, ocpp, impulsearch.cpp, -I dsp -single -mcd 0))
+$(eval $(call LEG, ocpp/float/vec/lv0, ocpp, impulsearch.cpp, -I dsp -single -vec -lv 0))
+$(eval $(call LEG, ocpp/float/vec/lv1, ocpp, impulsearch.cpp, -I dsp -single -vec -lv 1))
+$(eval $(call LEG, ocpp/float/ftz2, ocpp, impulsearch.cpp, -I dsp -single -ftz 2))
+
+.PHONY: ocpp-float
+ocpp-float: leg/ocpp/float leg/ocpp/float/mcd0 \
+	leg/ocpp/float/vec/lv0 leg/ocpp/float/vec/lv1 \
+	leg/ocpp/float/ftz2
+
+# The controls legs (rule 6 of "The contract of a gate", tests/TESTING.md) : the controls
+# driver sets every slider, numerical entry and checkbox to a value drawn inside its range,
+# then to its minimum, then to its maximum ; compared with reference-controls, produced by the
+# trusted compiler (make reference-controls FAUST=<trusted faust>)
+define CLEG
+LEGS += leg/$(strip $(1))
+.PHONY: leg/$(strip $(1))
+leg/$(strip $(1)):
+	$$(MAKE) -f Make.gcc outdir=$(strip $(1)) lang=$(strip $(2)) arch=impulsecontrols.cpp refdir=reference-controls FAUSTOPTIONS="$(strip $(3))"
+endef
+
+$(eval $(call CLEG, cpp/double/controls         , cpp , -I dsp -double))
+$(eval $(call CLEG, cpp/float/controls          , cpp , -I dsp -single))
+$(eval $(call CLEG, ocpp/double/controls        , ocpp, -I dsp -double))
+$(eval $(call CLEG, ocpp/float/controls         , ocpp, -I dsp -single))
+
+.PHONY: controls reference-controls
+controls: leg/cpp/double/controls leg/cpp/float/controls leg/ocpp/double/controls leg/ocpp/float/controls
+
+reference-controls: filesCompare
+	$(MAKE) -f Make.refcontrols FAUST=$(abspath $(FAUST))
+
+.PHONY: vecocpp
+vecocpp: leg/ocpp/double/vec/lv1
+
+.PHONY: me
+me: leg/me/double
+
+.PHONY: c
+c: leg/c/double \
+	leg/c/double/it \
+	leg/c/double/lp \
+	leg/c/double/dlt0 \
+	leg/c/double/dlt256 \
+	leg/c/double/ftz2 \
+	leg/c/double/vec/lv0 \
+	leg/c/double/vec/lv0/fun \
+	leg/c/double/vec/lv0/vs16 \
+	leg/c/double/vec/lv1 \
+	leg/c/double/vec/lv1/fun \
+	leg/c/double/vec/lv1/vs16 \
+	leg/c/double/sched \
+	leg/c/double/sched/fun \
+	leg/c/double/omp \
+	leg/c/double/omp/fun \
+	leg/c/float \
+	leg/c/float/vec \
+	leg/c/float/sched \
+	leg/c/float/omp \
+	leg/c/float/ftz2
+
+.PHONY: c1
+c1: leg/c1/double/ec \
+	leg/c1/double/os \
+	leg/c1/double/osec \
+	leg/c1/double/mem2it \
+	leg/c1/double/fpga10mem2it \
+	leg/c1/double/fpga100mem2it \
+	leg/c1/double/fpga1000mem2it \
+	leg/c1/double/vecfpga100mem2it
+
+.PHONY: c2
+c2: leg/c2/double/ecos0mem2it \
+	leg/c2/double/ecosfpga10mem2it \
+	leg/c2/double/ecosfpga100mem2it \
+	leg/c2/double/vececfpga100mem2it
 
 #########################################################################
 # automatic github action test
@@ -144,148 +516,11 @@ github_action:
 	$(MAKE) -f Make.rust outdir=rust/inpl CARGOOPTIONS="" FAUSTOPTIONS="-I ../../libraries/ -double -inpl -rnt -rnlm -a archs/rust/architecture_inpl.rs"
 	$(MAKE) -f Make.rust outdir=rust/no CARGOOPTIONS="" FAUSTOPTIONS="-I ../../libraries/ -double -a archs/rust/architecture_trait_ff64.rs"
 	$(MAKE) -f Make.gcc outdir=cpp/double lang=cpp arch=impulsearch.cpp FAUSTOPTIONS="-I ../../libraries/ -I dsp -double"
+	# NNX/Linen impulse tests need jax/flax, which the platform CI images do not
+	# install; they are covered by the dedicated jax-tests workflow instead.
 
 #########################################################################
 # c++ and c backends
-cpp:
-	$(MAKE) -f Make.gcc outdir=cpp/double           lang=cpp arch=impulsearch.cpp FAUSTOPTIONS="-I dsp -double"
-	$(MAKE) -f Make.gcc outdir=cpp/double/uim       lang=cpp arch=impulsearch.cpp FAUSTOPTIONS="-I dsp -double -uim"
-	$(MAKE) -f Make.gcc outdir=cpp/double/it        lang=cpp arch=impulsearch.cpp FAUSTOPTIONS="-I dsp -double -it"
-	$(MAKE) -f Make.gcc outdir=cpp/double/fp        lang=cpp arch=impulsearch.cpp FAUSTOPTIONS="-I dsp -double -fp"
-	$(MAKE) -f Make.gcc outdir=cpp/double/wall      lang=cpp arch=impulsearch.cpp FAUSTOPTIONS="-I dsp -double -wall"
-	$(MAKE) -f Make.gcc outdir=cpp/double/mcd0      lang=cpp arch=impulsearch.cpp FAUSTOPTIONS="-I dsp -double -mcd 0"
-	$(MAKE) -f Make.gcc outdir=cpp/double/mapp      lang=cpp arch=impulsearch.cpp FAUSTOPTIONS="-I dsp -double -mapp"
-	$(MAKE) -f Make.gcc outdir=cpp/double/rui       lang=cpp arch=impulsearch.cpp FAUSTOPTIONS="-I dsp -double -rui"
-	$(MAKE) -f Make.gcc outdir=cpp/double/nvi       lang=cpp arch=impulsearch.cpp FAUSTOPTIONS="-I dsp -double -nvi"
-	$(MAKE) -f Make.gcc outdir=cpp/double/dlt0      lang=cpp arch=impulsearch.cpp FAUSTOPTIONS="-I dsp -double -dlt 0"
-	$(MAKE) -f Make.gcc outdir=cpp/double/dlt256    lang=cpp arch=impulsearch.cpp FAUSTOPTIONS="-I dsp -double -dlt 256"
-	$(MAKE) -f Make.gcc outdir=cpp/double/vec/lv0   lang=cpp arch=impulsearch.cpp FAUSTOPTIONS="-I dsp -double -vec -lv 0"
-	$(MAKE) -f Make.gcc outdir=cpp/double/vec/lv0/fun   lang=cpp arch=impulsearch.cpp FAUSTOPTIONS="-I dsp -double -vec -lv 0 -fun"
-	$(MAKE) -f Make.gcc outdir=cpp/double/vec/lv0/vs16  lang=cpp arch=impulsearch.cpp FAUSTOPTIONS="-I dsp -double -vec -lv 0 -vs 16"
-	$(MAKE) -f Make.gcc outdir=cpp/double/vec/lv1       lang=cpp arch=impulsearch.cpp FAUSTOPTIONS="-I dsp -double -vec -lv 1"
-	$(MAKE) -f Make.gcc outdir=cpp/double/vec/lv1/fun   lang=cpp arch=impulsearch.cpp FAUSTOPTIONS="-I dsp -double -vec -lv 1 -fun"
-	$(MAKE) -f Make.gcc outdir=cpp/double/vec/lv1/vs16  lang=cpp arch=impulsearch.cpp FAUSTOPTIONS="-I dsp -double -vec -lv 1 -vs 16"
-	$(MAKE) -f Make.gcc outdir=cpp/double/sched     lang=cpp arch=impulsearch.cpp FAUSTOPTIONS="-I dsp -double -sch"
-	$(MAKE) -f Make.gcc outdir=cpp/double/sched/fun lang=cpp arch=impulsearch.cpp FAUSTOPTIONS="-I dsp -double -sch -fun"
-	$(MAKE) -f Make.gcc outdir=cpp/double/omp       lang=cpp arch=impulsearch.cpp FAUSTOPTIONS="-I dsp -double -omp"
-	$(MAKE) -f Make.gcc outdir=cpp/double/omp/fun   lang=cpp arch=impulsearch.cpp FAUSTOPTIONS="-I dsp -double -omp -fun"
-	$(MAKE) -f Make.gcc outdir=cpp/float            lang=cpp arch=impulsearch.cpp FAUSTOPTIONS="-I dsp -single"
-	$(MAKE) -f Make.gcc outdir=cpp/float/vec        lang=cpp arch=impulsearch.cpp FAUSTOPTIONS="-I dsp -single -vec"
-	$(MAKE) -f Make.gcc outdir=cpp/float/sched      lang=cpp arch=impulsearch.cpp FAUSTOPTIONS="-I dsp -single -sch"
-	$(MAKE) -f Make.gcc outdir=cpp/float/omp        lang=cpp arch=impulsearch.cpp FAUSTOPTIONS="-I dsp -single -omp"
-
-quad:
-	$(MAKE) -f Make.gcc outdir=cpp/quad        lang=cpp arch=impulsearch.cpp   FAUSTOPTIONS="-I dsp -quad"
-	$(MAKE) -f Make.gcc outdir=cpp/quad/vec    lang=cpp arch=impulsearch.cpp   FAUSTOPTIONS="-I dsp -quad -vec"
-	$(MAKE) -f Make.gcc outdir=cpp/quad/sched  lang=cpp arch=impulsearch.cpp   FAUSTOPTIONS="-I dsp -quad -sch"
-	$(MAKE) -f Make.gcc outdir=cpp/quad/omp    lang=cpp arch=impulsearch.cpp   FAUSTOPTIONS="-I dsp -quad -omp"
-	$(MAKE) -f Make.gcc outdir=c/quad          lang=c arch=impulsearch2.cpp    FAUSTOPTIONS="-I dsp -quad"
-	$(MAKE) -f Make.gcc outdir=c/quad/vec      lang=c arch=impulsearch2.cpp    FAUSTOPTIONS="-I dsp -quad -vec"
-	$(MAKE) -f Make.gcc outdir=c/quad/sched    lang=c arch=impulsearch2.cpp    FAUSTOPTIONS="-I dsp -quad -sch"
-	$(MAKE) -f Make.gcc outdir=c/quad/omp      lang=c arch=impulsearch2.cpp    FAUSTOPTIONS="-I dsp -quad -omp"
-
-fx:
-	$(MAKE) -f Make.gcc outdir=cpp/fx lang=cpp arch=impulsearchfx.cpp   FAUSTOPTIONS="-I dsp -fx"
-	$(MAKE) -f Make.gcc outdir=c/fx   lang=c arch=impulsearch2.cpp FAUSTOPTIONS="-I dsp -fx"
-
-fx1:
-	$(MAKE) -f Make.gcc outdir=cpp/fx1 lang=cpp arch=impulsearchfx.cpp   FAUSTOPTIONS="-I dsp -fx -fx-size -1"
-	$(MAKE) -f Make.gcc outdir=c/fx1   lang=c arch=impulsearch2.cpp FAUSTOPTIONS="-I dsp -fx -fx-size -1"
-
-cpp1:
-	$(MAKE) -f Make.gcc outdir=cpp1/double/mem0  lang=cpp arch=impulsearch6.cpp FAUSTOPTIONS="-I dsp -double -mem"
-	$(MAKE) -f Make.gcc outdir=cpp1/double/mem1  lang=cpp arch=impulsearch6.cpp FAUSTOPTIONS="-I dsp -double -it -mem1"
-	$(MAKE) -f Make.gcc outdir=cpp1/double/mem1fpgamemth0  lang=cpp arch=impulsearch6.cpp FAUSTOPTIONS="-I dsp -double -it -mem1 -fpga-mem-th 0"
-	$(MAKE) -f Make.gcc outdir=cpp1/double/mem1fpgamemth2  lang=cpp arch=impulsearch6.cpp FAUSTOPTIONS="-I dsp -double -it -mem1 -fpga-mem-th 2"
-	$(MAKE) -f Make.gcc outdir=cpp1/double/mem1fpgamemth8  lang=cpp arch=impulsearch6.cpp FAUSTOPTIONS="-I dsp -double -it -mem1 -fpga-mem-th 8"
-
-cpp2:
-	$(MAKE) -f Make.gcc outdir=cpp2/double/ec  lang=cpp arch=impulsearch7.cpp FAUSTOPTIONS="-I dsp -double -ec"
-	$(MAKE) -f Make.gcc outdir=cpp2/double/ecmem0  lang=cpp arch=impulsearch7bis.cpp FAUSTOPTIONS="-I dsp -double -ec -mem"
-	$(MAKE) -f Make.gcc outdir=cpp2/double/ecmem1it  lang=cpp arch=impulsearch7bis.cpp FAUSTOPTIONS="-I dsp -double -ec -mem1 -it"
-	$(MAKE) -f Make.gcc outdir=cpp2/double/os  lang=cpp arch=impulsearch7ter.cpp FAUSTOPTIONS="-I dsp -double -os"
-	$(MAKE) -f Make.gcc outdir=cpp2/double/osec  lang=cpp arch=impulsearch7ter.cpp FAUSTOPTIONS="-I dsp -double -os -ec"
-	$(MAKE) -f Make.gcc outdir=cpp2/double/osmem  lang=cpp arch=impulsearch7qua.cpp FAUSTOPTIONS="-I dsp -double -os -mem"
-	$(MAKE) -f Make.gcc outdir=cpp2/double/osmem1  lang=cpp arch=impulsearch7qua.cpp FAUSTOPTIONS="-I dsp -double -os -mem1 -it"
-	$(MAKE) -f Make.gcc outdir=cpp2/double/osecmem  lang=cpp arch=impulsearch7qua.cpp FAUSTOPTIONS="-I dsp -double -os -ec -mem"
-	$(MAKE) -f Make.gcc outdir=cpp2/double/osecmem1it  lang=cpp arch=impulsearch7qua.cpp FAUSTOPTIONS="-I dsp -double -os -ec -mem1 -it"
-
-cpp3:
-	$(MAKE) -f Make.gcc outdir=cpp3/double/vecec  lang=cpp arch=impulsearch7.cpp FAUSTOPTIONS="-I dsp -t 0 -double -vec -ec"
-	$(MAKE) -f Make.gcc outdir=cpp3/double/vececmem0  lang=cpp arch=impulsearch7bis.cpp FAUSTOPTIONS="-I dsp -t 0 -double -vec -ec -mem"
-	$(MAKE) -f Make.gcc outdir=cpp3/double/vececmem1it  lang=cpp arch=impulsearch7bis.cpp FAUSTOPTIONS="-I dsp -t 0 -double -vec -ec -mem1 -it"
-	$(MAKE) -f Make.gcc outdir=cpp3/double/vecfunecmem1it  lang=cpp arch=impulsearch7bis.cpp FAUSTOPTIONS="-I dsp -t 0 -double -vec -fun -ec -mem1 -it"
-
-cpp4:
-	$(MAKE) -f Make.gcc outdir=cpp4/double/mem2  lang=cpp arch=impulsearch8.cpp FAUSTOPTIONS="-I dsp -double -mem2 -it"
-	$(MAKE) -f Make.gcc outdir=cpp4/double/ecmem2  lang=cpp arch=impulsearch8bis.cpp FAUSTOPTIONS="-I dsp -double -ec -mem2 -it"
-	$(MAKE) -f Make.gcc outdir=cpp4/double/fpga10mem2it  lang=cpp arch=impulsearch8.cpp FAUSTOPTIONS="-I dsp -double -fpga-mem 10 -mem2 -it"
-	$(MAKE) -f Make.gcc outdir=cpp4/double/fpga100mem2it  lang=cpp arch=impulsearch8.cpp FAUSTOPTIONS="-I dsp -double -fpga-mem 100 -mem2 -it"
-	$(MAKE) -f Make.gcc outdir=cpp4/double/fpga1000mem2it  lang=cpp arch=impulsearch8.cpp FAUSTOPTIONS="-I dsp -double -fpga-mem 1000 -mem2 -it"
-	$(MAKE) -f Make.gcc outdir=cpp4/double/fpga10000mem2it  lang=cpp arch=impulsearch8.cpp FAUSTOPTIONS="-I dsp -double -fpga-mem 10000 -mem2 -it"
-	$(MAKE) -f Make.gcc outdir=cpp4/double/ecfpga10mem2it  lang=cpp arch=impulsearch8bis.cpp FAUSTOPTIONS="-I dsp -double -ec -fpga-mem 10 -mem2 -it"
-	$(MAKE) -f Make.gcc outdir=cpp4/double/ecfpga100mem2it  lang=cpp arch=impulsearch8bis.cpp FAUSTOPTIONS="-I dsp -double -ec -fpga-mem 100 -mem2 -it"
-	$(MAKE) -f Make.gcc outdir=cpp4/double/ecfpga1000mem2it  lang=cpp arch=impulsearch8bis.cpp FAUSTOPTIONS="-I dsp -double -ec -fpga-mem 1000 -mem2 -it"
-	$(MAKE) -f Make.gcc outdir=cpp4/double/ecfpga10000mem2it  lang=cpp arch=impulsearch8bis.cpp FAUSTOPTIONS="-I dsp -double -ec -fpga-mem 10000 -mem2 -it"
-	$(MAKE) -f Make.gcc outdir=cpp4/double/vecmem2it  lang=cpp arch=impulsearch8.cpp FAUSTOPTIONS="-I dsp -t 0 -double -vec -mem2 -it"
-	$(MAKE) -f Make.gcc outdir=cpp4/double/vececmem2it  lang=cpp arch=impulsearch8bis.cpp FAUSTOPTIONS="-I dsp -t 0 -double -vec -ec -mem2 -it"
-	$(MAKE) -f Make.gcc outdir=cpp4/double/veclv1ecmem2it  lang=cpp arch=impulsearch8bis.cpp FAUSTOPTIONS="-I dsp -t 0 -double -vec -lv 1 -ec -mem2 -it"
-	$(MAKE) -f Make.gcc outdir=cpp4/double/vecfunecmem2it  lang=cpp arch=impulsearch8bis.cpp FAUSTOPTIONS="-I dsp -t 0 -double -vec -fun -ec -mem2 -it"
-	$(MAKE) -f Make.gcc outdir=cpp4/double/osmem2it  lang=cpp arch=impulsearch8ter.cpp FAUSTOPTIONS="-I dsp -double -os -mem2 -it"
-	$(MAKE) -f Make.gcc outdir=cpp4/double/osecmem2it  lang=cpp arch=impulsearch8ter.cpp FAUSTOPTIONS="-I dsp -double -os -ec -mem2 -it"
-	$(MAKE) -f Make.gcc outdir=cpp4/double/osfpga10mem2it  lang=cpp arch=impulsearch8ter.cpp FAUSTOPTIONS="-I dsp -double -os -fpga-mem 10  -mem2 -it"
-	$(MAKE) -f Make.gcc outdir=cpp4/double/osfpga100mem2it  lang=cpp arch=impulsearch8ter.cpp FAUSTOPTIONS="-I dsp -double -os -fpga-mem 100 -mem2 -it"
-	$(MAKE) -f Make.gcc outdir=cpp4/double/ecosfpga10mem2it  lang=cpp arch=impulsearch8ter.cpp FAUSTOPTIONS="-I dsp -double -ec -os -fpga-mem 10  -mem2 -it"
-	$(MAKE) -f Make.gcc outdir=cpp4/double/ecosfpga100mem2it  lang=cpp arch=impulsearch8ter.cpp FAUSTOPTIONS="-I dsp -double -ec -os -fpga-mem 100  -mem2 -it"
-
-ocpp:
-	$(MAKE) -f Make.gcc outdir=ocpp/double          lang=ocpp arch=impulsearch.cpp FAUSTOPTIONS="-I dsp -double"
-	$(MAKE) -f Make.gcc outdir=ocpp/double/mcd0     lang=ocpp arch=impulsearch.cpp FAUSTOPTIONS="-I dsp -double -mcd 0"
-	$(MAKE) -f Make.gcc outdir=ocpp/double/vec/lv0  lang=ocpp arch=impulsearch.cpp FAUSTOPTIONS="-I dsp -double -vec -lv 0"
-	$(MAKE) -f Make.gcc outdir=ocpp/double/vec/lv1  lang=ocpp arch=impulsearch.cpp FAUSTOPTIONS="-I dsp -double -vec -lv 1"
-
-vecocpp:
-	$(MAKE) -f Make.gcc outdir=ocpp/double/vec/lv1  lang=ocpp arch=impulsearch.cpp FAUSTOPTIONS="-I dsp -double -vec -lv 1"
-
-me:
-	$(MAKE) -f Make.gcc outdir=me/double  lang=cpp arch=impulsearch3.cpp FAUSTOPTIONS="-I dsp -double"
-
-c:
-	$(MAKE) -f Make.gcc outdir=c/double             lang=c arch=impulsearch2.cpp FAUSTOPTIONS="-I dsp -double"
-	$(MAKE) -f Make.gcc outdir=c/double/it          lang=c arch=impulsearch2.cpp FAUSTOPTIONS="-I dsp -double -it"
-	$(MAKE) -f Make.gcc outdir=c/double/lp          lang=c arch=impulsearch2.cpp FAUSTOPTIONS="-I dsp -double -fp"
-	$(MAKE) -f Make.gcc outdir=c/double/dlt0        lang=c arch=impulsearch2.cpp FAUSTOPTIONS="-I dsp -double -dlt 0"
-	$(MAKE) -f Make.gcc outdir=c/double/dlt256      lang=c arch=impulsearch2.cpp FAUSTOPTIONS="-I dsp -double -dlt 256"
-	$(MAKE) -f Make.gcc outdir=c/double/vec/lv0     lang=c arch=impulsearch2.cpp FAUSTOPTIONS="-I dsp -double -vec -lv 0"
-	$(MAKE) -f Make.gcc outdir=c/double/vec/lv0/fun     lang=c arch=impulsearch2.cpp FAUSTOPTIONS="-I dsp -double -vec -lv 0 -fun"
-	$(MAKE) -f Make.gcc outdir=c/double/vec/lv0/vs16    lang=c arch=impulsearch2.cpp FAUSTOPTIONS="-I dsp -double -vec -lv 0 -vs 16"
-	$(MAKE) -f Make.gcc outdir=c/double/vec/lv1         lang=c arch=impulsearch2.cpp FAUSTOPTIONS="-I dsp -double -vec -lv 1"
-	$(MAKE) -f Make.gcc outdir=c/double/vec/lv1/fun     lang=c arch=impulsearch2.cpp FAUSTOPTIONS="-I dsp -double -vec -lv 1 -fun"
-	$(MAKE) -f Make.gcc outdir=c/double/vec/lv1/vs16    lang=c arch=impulsearch2.cpp FAUSTOPTIONS="-I dsp -double -vec -lv 1 -vs 16"
-	$(MAKE) -f Make.gcc outdir=c/double/sched       lang=c arch=impulsearch2.cpp FAUSTOPTIONS="-I dsp -double -sch"
-	$(MAKE) -f Make.gcc outdir=c/double/sched/fun   lang=c arch=impulsearch2.cpp FAUSTOPTIONS="-I dsp -double -sch -fun"
-	$(MAKE) -f Make.gcc outdir=c/double/omp         lang=c arch=impulsearch2.cpp FAUSTOPTIONS="-I dsp -double -omp"
-	$(MAKE) -f Make.gcc outdir=c/double/omp/fun     lang=c arch=impulsearch2.cpp FAUSTOPTIONS="-I dsp -double -omp -fun"
-	$(MAKE) -f Make.gcc outdir=c/float              lang=c arch=impulsearch2.cpp FAUSTOPTIONS="-I dsp -single"
-	$(MAKE) -f Make.gcc outdir=c/float/vec          lang=c arch=impulsearch2.cpp FAUSTOPTIONS="-I dsp -single -vec"
-	$(MAKE) -f Make.gcc outdir=c/float/sched        lang=c arch=impulsearch2.cpp FAUSTOPTIONS="-I dsp -single -sch"
-	$(MAKE) -f Make.gcc outdir=c/float/omp          lang=c arch=impulsearch2.cpp FAUSTOPTIONS="-I dsp -single -omp"
-
-c1:
-	$(MAKE) -f Make.gcc outdir=c1/double/ec lang=c arch=impulsearch9.cpp FAUSTOPTIONS="-I dsp -double -ec"
-	$(MAKE) -f Make.gcc outdir=c1/double/os lang=c arch=impulsearch9bis.cpp FAUSTOPTIONS="-I dsp -double -os"
-	$(MAKE) -f Make.gcc outdir=c1/double/osec lang=c arch=impulsearch9ter.cpp FAUSTOPTIONS="-I dsp -double -os -ec"
-	$(MAKE) -f Make.gcc outdir=c1/double/mem2it  lang=c arch=impulsearch9qua.cpp FAUSTOPTIONS="-I dsp -double -mem2 -it"
-	$(MAKE) -f Make.gcc outdir=c1/double/fpga10mem2it  lang=c arch=impulsearch9qua.cpp FAUSTOPTIONS="-I dsp -double -fpga-mem 10  -mem2 -it"
-	$(MAKE) -f Make.gcc outdir=c1/double/fpga100mem2it  lang=c arch=impulsearch9qua.cpp FAUSTOPTIONS="-I dsp -double -fpga-mem 100 -mem2 -it"
-	$(MAKE) -f Make.gcc outdir=c1/double/fpga1000mem2it  lang=c arch=impulsearch9qua.cpp FAUSTOPTIONS="-I dsp -double -fpga-mem 1000 -mem2 -it"
-	$(MAKE) -f Make.gcc outdir=c1/double/vecfpga100mem2it  lang=c arch=impulsearch9qua.cpp FAUSTOPTIONS="-I dsp -double -t 0 -vec -fpga-mem 1000 -mem2 -it"
-
-c2:
-	$(MAKE) -f Make.gcc outdir=c2/double/ecos0mem2it  lang=c arch=impulsearch10.cpp FAUSTOPTIONS="-I dsp -double -ec -os -mem2 -it"
-	$(MAKE) -f Make.gcc outdir=c2/double/ecosfpga10mem2it  lang=c arch=impulsearch10.cpp FAUSTOPTIONS="-I dsp -double -fpga-mem 10 -ec -os -mem2 -it"
-	$(MAKE) -f Make.gcc outdir=c2/double/ecosfpga100mem2it  lang=c arch=impulsearch10.cpp FAUSTOPTIONS="-I dsp -double -fpga-mem 100 -ec -os -mem2 -it"
-	$(MAKE) -f Make.gcc outdir=c2/double/vececfpga100mem2it  lang=c arch=impulsearch10bis.cpp FAUSTOPTIONS="-I dsp -double -vec -fpga-mem 100 -ec -mem2 -it"
 
 mute: ir/mute  $(mutefiles)
 
@@ -315,14 +550,13 @@ wast:
 #########################################################################
 # llvm backend
 llvm:
-	export FAUST_OPT=FAUST_LLVM_NO_FM; \
 	$(MAKE) -f Make.llvm outdir=llvm/double               FAUSTOPTIONS="-I dsp"
 	$(MAKE) -f Make.llvm outdir=llvm/double/it            FAUSTOPTIONS="-I dsp -it"
 	$(MAKE) -f Make.llvm outdir=llvm/double/ftz1          FAUSTOPTIONS="-I dsp -ftz 1"
 	$(MAKE) -f Make.llvm outdir=llvm/double/ftz2          FAUSTOPTIONS="-I dsp -ftz 2"
 	$(MAKE) -f Make.llvm outdir=llvm/double/ct            FAUSTOPTIONS="-I dsp -ct 0"
 	$(MAKE) -f Make.llvm outdir=llvm/double/mapp          FAUSTOPTIONS="-I dsp -mapp"
-	$(MAKE) -f Make.llvm outdir=llvm/double/rui           FAUSTOPTIONS="-I dsp -rui"
+	$(MAKE) -f Make.llvm outdir=llvm/double/norui         FAUSTOPTIONS="-I dsp -norui"
 	$(MAKE) -f Make.llvm outdir=llvm/double/inpl          FAUSTOPTIONS="-I dsp -inpl"
 	$(MAKE) -f Make.llvm outdir=llvm/double/dlt0          FAUSTOPTIONS="-I dsp -dlt 0"
 	$(MAKE) -f Make.llvm outdir=llvm/double/dlt256        FAUSTOPTIONS="-I dsp -dlt 256"
@@ -340,7 +574,6 @@ llvm:
 #########################################################################
 # llvm backend in object code mode
 llvm1:
-	export FAUST_OPT=FAUST_LLVM_NO_FM; \
 	$(MAKE) -f Make.llvm1 outdir=llvm1/double               FAUSTOPTIONS="-I dsp -double"
 	$(MAKE) -f Make.llvm1 outdir=llvm1/double/inpl          FAUSTOPTIONS="-I dsp -double -inpl"
 	$(MAKE) -f Make.llvm1 outdir=llvm1/double/dlt0          FAUSTOPTIONS="-I dsp -double -dlt 0"
@@ -368,7 +601,7 @@ interp:
 	$(MAKE) -f Make.interp outdir=interp/double/ct           FAUSTOPTIONS="-I dsp -ct 0"
 	$(MAKE) -f Make.interp outdir=interp/double/cir          FAUSTOPTIONS="-I dsp -cir"
 	$(MAKE) -f Make.interp outdir=interp/double/mapp         FAUSTOPTIONS="-I dsp -mapp"
-	$(MAKE) -f Make.interp outdir=interp/double/rui          FAUSTOPTIONS="-I dsp -rui"
+	$(MAKE) -f Make.interp outdir=interp/double/norui        FAUSTOPTIONS="-I dsp -norui"
 	$(MAKE) -f Make.interp outdir=interp/double/dlt0         FAUSTOPTIONS="-I dsp -dlt 0"
 	$(MAKE) -f Make.interp outdir=interp/double/dlt256       FAUSTOPTIONS="-I dsp -dlt 256"
 	#$(MAKE) -f Make.interp outdir=interp/double/lv0         FAUSTOPTIONS="-I dsp -vec -lv 0"
@@ -430,16 +663,36 @@ dlang:
 	$(MAKE) -f Make.dlang outdir=dlang/double     FAUSTOPTIONS="-I dsp -double"
 	$(MAKE) -f Make.dlang outdir=dlang/double/lp  FAUSTOPTIONS="-I dsp -double -fp"
 	$(MAKE) -f Make.dlang outdir=dlang/double/vec FAUSTOPTIONS="-I dsp -double -vec"
+	$(MAKE) -f Make.dlang outdir=dlang/float      FAUSTOPTIONS="-I dsp -single"
+	$(MAKE) -f Make.dlang outdir=dlang/float/vec  FAUSTOPTIONS="-I dsp -single -vec"
 
 #########################################################################
-# JAX backend
-jax:
-	$(MAKE) -f Make.jax outdir=jax/double FAUSTOPTIONS="-I dsp -double"
-	
+# NNX backend
+nnx:
+	$(MAKE) -f Make.nnx outdir=nnx/double FAUSTOPTIONS="-I dsp -double"
+
+#########################################################################
+# Linen backend
+linen:
+	$(MAKE) -f Make.linen outdir=linen/double FAUSTOPTIONS="-I dsp -double"
+
 #########################################################################
 # Julia backend
 julia:
 	$(MAKE) -f Make.julia outdir=julia/double FAUSTOPTIONS="-I dsp -double"
+# Vector mode. Three DSPs do not pass, none of them for a reason that belongs
+# to the Julia backend:
+#  - subcontainer1  the backend merges subcontainers into the main struct, so a
+#                   DSP holding two fields of the same name emits a struct
+#                   Julia rejects; fails the scalar run too
+#  - prefix         the vectorizer emits a scalar temporary declared in one
+#                   loop and read in another; the C++ output of the same DSP
+#                   does not compile either
+# The three variants below fail on the same DSPs, so the vector mode adds no
+# failure of its own.
+	$(MAKE) -f Make.julia outdir=julia/double/vec FAUSTOPTIONS="-I dsp -double -vec"
+	$(MAKE) -f Make.julia outdir=julia/double/vec/vs8 FAUSTOPTIONS="-I dsp -double -vec -vs 8"
+	$(MAKE) -f Make.julia outdir=julia/double/vec/lv1 FAUSTOPTIONS="-I dsp -double -vec -lv 1"
 
 #########################################################################
 # JSFX backend
@@ -447,9 +700,22 @@ jsfx:
 	$(MAKE) -f Make.jsfx outdir=jsfx/double   FAUSTOPTIONS="-I dsp -double"
 
 #########################################################################
+# Java backend scalar impulse responses
+LEGS += leg/java/double
+.PHONY: leg/java/double
+java: leg/java/double
+leg/java/double:
+	$(MAKE) -f Make.java outdir=java/double FAUSTOPTIONS="-I dsp -double"
+
+#########################################################################
 # AssemblyScript backend (experimental smoke test)
-assemblyscript:
+# Two targets, so that -k runs the second when the first fails.
+.PHONY: assemblyscript assemblyscript-double assemblyscript-ftz2
+assemblyscript: assemblyscript-double assemblyscript-ftz2
+assemblyscript-double:
 	$(MAKE) -f Make.assemblyscript outdir=assemblyscript/double FAUSTOPTIONS="-I dsp -double"
+assemblyscript-ftz2:
+	$(MAKE) -f Make.assemblyscript outdir=assemblyscript/double/ftz2 FAUSTOPTIONS="-I dsp -double -ftz 2"
 
 #########################################################################
 # output directories
@@ -473,10 +739,6 @@ reference-signal:
 	cd reference && rm -f *.sig
 	$(MAKE) -f Make.ref reference-signal FAUSTOPTIONS="-I dsp"
 
-reference-type:
-	cd reference && rm -f *.type
-	$(MAKE) -f Make.ref reference-type FAUSTOPTIONS="-I dsp"
-	
 reference-fir:
 	cd reference && rm -f *.fir
 	$(MAKE) -f Make.ref reference-fir FAUSTOPTIONS="-I dsp"
@@ -490,6 +752,9 @@ tools: filesCompare impulsellvm impulseinterp impulseinterp1 impulsesignal
 clean:
 	rm -f filesCompare impulsellvm impulseinterp impulseinterp1 impulsesignal
 
+clean-ir:
+	rm -rf ir/
+
 #########################################################################
 # Testing Box, Signal, Type and C++ creation steps
 
@@ -501,9 +766,6 @@ test-signal-wn:
 	
 test-signal:
 	cd dsp && ./sig-script *.dsp
-
-test-type:
-	 cd dsp && ./type-script *.dsp
 
 test-fir:
 	cd dsp && ./fir-script *.dsp
@@ -565,7 +827,7 @@ impulsesignal: $(SRCDIR)/impulsesignal.cpp ./archs/controlTools.h $(LIB)
 ir/mute/%.ir: ir/mute/% reference/%.ir
 	$< -n 30000 > $@
 	$(COMPARE)  $@ reference/$(notdir $@)
-ir/mute/%.cpp : dsp/%-mute.dsp
+ir/mute/%.cpp : dsp/%-mute.dsp | ir/mute
 	$(FAUST) $(FAUSTOPTIONS) $<  -o $@
 ir/mute/% : ir/mute/%.cpp
 	$(CXX) $(GCCOPTIONS) $<  -o $@

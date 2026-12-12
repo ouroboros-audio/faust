@@ -317,7 +317,15 @@ struct LocalVariableCounter : public DispatchVisitor {
         Typed::VarType      type   = inst->fType->getType();
         Address::AccessType access = inst->getAccess();
 
-        faustassert(fLocalVarTable.find(name) == fLocalVarTable.end());
+        // A block inlined twice in one function declares its locals again : the fill code of
+        // a table generator that fills two tables, in classInit. The copies run one after
+        // the other and each one writes a local before reading it, so the same name, with
+        // the same type and access, is the same local.
+        auto prev = fLocalVarTable.find(name);
+        if (prev != fLocalVarTable.end()) {
+            faustassert(prev->second.fType == type && prev->second.fAccess == access);
+            return;
+        }
 
         // stack/loop variables accessed by [var_num, type] pairs
         if (access & Address::kStack || access & Address::kLoop) {
@@ -1137,6 +1145,9 @@ class WASMInstVisitor : public DispatchVisitor, public WASInst {
             } else {
                 // Local variable
                 LocalVarDesc  local = fLocalVarTable[indexed->getName()];
+                // An array of pointers (like the soundfile buffers) uses 4 bytes items,
+                // whatever the sample size
+                int           shift = isRealPtrPtrType(local.fType) ? 2 : offStrNum;
                 Int32NumInst* num;
                 if ((num = dynamic_cast<Int32NumInst*>(indexed->getIndex()))) {
                     // Hack for 'soundfile'
@@ -1146,13 +1157,13 @@ class WASMInstVisitor : public DispatchVisitor, public WASInst {
                         *fOut << int8_t(BinaryConsts::I32Const)
                               << S32LEB(struct_type->fType->getOffset(num->fNum));
                     } else {
-                        *fOut << int8_t(BinaryConsts::I32Const) << S32LEB(num->fNum << offStrNum);
+                        *fOut << int8_t(BinaryConsts::I32Const) << S32LEB(num->fNum << shift);
                     }
                     *fOut << int8_t(WasmOp::I32Add);
                 } else {
                     *fOut << int8_t(BinaryConsts::LocalGet) << U32LEB(local.fIndex);
                     indexed->getIndex()->accept(this);
-                    *fOut << int8_t(BinaryConsts::I32Const) << S32LEB(offStrNum);
+                    *fOut << int8_t(BinaryConsts::I32Const) << S32LEB(shift);
                     *fOut << int8_t(WasmOp::I32Shl);
                     *fOut << int8_t(WasmOp::I32Add);
                 }
@@ -1259,9 +1270,14 @@ class WASMInstVisitor : public DispatchVisitor, public WASInst {
                     inst->fInst->accept(this);
                     *fOut << int8_t(BinaryConsts::I32WrapI64);
                 } else {
+                    // The saturating conversion: i32.trunc_f32_s traps on a NaN or
+                    // a value out of the int range, which stops the module (an
+                    // AudioWorklet stops rendering); i32.trunc_sat_f32_s gives 0
+                    // for a NaN and the nearest bound of the int range otherwise.
                     inst->fInst->accept(this);
-                    *fOut << ((gGlobal->gFloatSize == 1) ? int8_t(BinaryConsts::I32STruncF32)
-                                                         : int8_t(BinaryConsts::I32STruncF64));
+                    *fOut << int8_t(BinaryConsts::MiscPrefix);
+                    *fOut << int8_t(isF64(type) ? BinaryConsts::I32STruncSatF64
+                                                : BinaryConsts::I32STruncSatF32);
                 }
                 break;
 
@@ -1278,12 +1294,12 @@ class WASMInstVisitor : public DispatchVisitor, public WASInst {
                     faustassert(false);
                 } else if (isInt64Type(type)) {
                     inst->fInst->accept(this);
-                    *fOut << ((gGlobal->gFloatSize == 1) ? int8_t(BinaryConsts::F32SConvertI64)
-                                                         : int8_t(BinaryConsts::F64SConvertI64));
+                    *fOut << (isF64(inst->fType->getType()) ? int8_t(BinaryConsts::F64SConvertI64)
+                                                            : int8_t(BinaryConsts::F32SConvertI64));
                 } else if (isInt32Type(type) || isBoolType(type)) {
                     inst->fInst->accept(this);
-                    *fOut << ((gGlobal->gFloatSize == 1) ? int8_t(BinaryConsts::F32SConvertI32)
-                                                         : int8_t(BinaryConsts::F64SConvertI32));
+                    *fOut << (isF64(inst->fType->getType()) ? int8_t(BinaryConsts::F64SConvertI32)
+                                                            : int8_t(BinaryConsts::F32SConvertI32));
                 } else {
                     dump2FIR(inst);
                     faustassert(false);

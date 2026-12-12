@@ -91,7 +91,7 @@ void JAVACodeContainer::produceInternal()
     // Global declarations
     tab(n, *fOut);
     fCodeProducer.Tab(n);
-    // generateGlobalDeclarations(&fCodeProducer);
+    generateGlobalDeclarations(&fCodeProducer);
 
     tab(n, *fOut);
     *fOut << "final class " << fKlassName << " {";
@@ -125,10 +125,10 @@ void JAVACodeContainer::produceInternal()
     string counter = "count";
     if (fSubContainerType == kInt) {
         tab(n + 1, *fOut);
-        *fOut << "void fill" << fKlassName << subst("(int $0, int[] output) {", counter);
+        *fOut << "void fill" << fKlassName << subst("(int $0, int[] table) {", counter);
     } else {
         tab(n + 1, *fOut);
-        *fOut << "void fill" << fKlassName << subst("(int $0, $1[] output) {", counter, ifloat());
+        *fOut << "void fill" << fKlassName << subst("(int $0, $1[] table) {", counter, ifloat());
     }
     tab(n + 2, *fOut);
     fCodeProducer.Tab(n + 2);
@@ -166,6 +166,7 @@ void JAVACodeContainer::produceClass()
     tab(n + 1, *fOut);
     tab(n + 1, *fOut);
     fCodeProducer.Tab(n + 1);
+    generateExtGlobalDeclarations(&fCodeProducer);
     generateGlobalDeclarations(&fCodeProducer);
 
     // Generate gub containers
@@ -207,7 +208,7 @@ void JAVACodeContainer::produceClass()
             tab(n + 2, *fOut);
             *fOut << "m.declare(\"" << *(i.first) << "\", " << **(i.second.begin()) << ");";
         } else {
-            for (set<Tree>::iterator j = i.second.begin(); j != i.second.end(); j++) {
+            for (set<Tree, treeorder>::iterator j = i.second.begin(); j != i.second.end(); j++) {
                 if (j == i.second.begin()) {
                     tab(n + 2, *fOut);
                     *fOut << "m.declare(\"" << *(i.first) << "\", " << **j << ");";
@@ -331,6 +332,9 @@ void JAVAScalarCodeContainer::generateCompute(int n)
     // Generates one single scalar loop
     ForLoopInst* loop = fCurLoop->generateScalarLoop(fFullCount);
     loop->accept(&fCodeProducer);
+
+    // Preserve clocked values between successive compute calls.
+    generatePostComputeBlock(&fCodeProducer);
 
     tab(n + 1, *fOut);
     *fOut << "}";

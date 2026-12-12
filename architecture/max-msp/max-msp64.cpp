@@ -51,6 +51,7 @@
 #include <iostream>
 #include <fstream>
 #include <sstream>
+#include <mutex>
 
 #ifdef __APPLE__
 #include <Carbon/Carbon.h>
@@ -143,7 +144,7 @@ using namespace std;
 #define ASSIST_INLET 	1
 #define ASSIST_OUTLET 	2
 
-#define EXTERNAL_VERSION    "0.88"
+#define EXTERNAL_VERSION    "0.89"
 #define STR_SIZE            512
 
 #include "faust/gui/GUI.h"
@@ -160,6 +161,19 @@ using namespace std;
 
 list<GUI*> GUI::fGuiList;
 ztimedmap GUI::gTimedZoneMap;
+
+#if defined(MIDICTRL) || defined(OSCCTRL)
+namespace {
+
+// GUI keeps a registry shared by every instance of this external, whereas each
+// object only owns a per-instance mutex. This lock serializes mutation of that
+// registry (MidiUI and OSCUI creation and destruction) with a global refresh.
+std::recursive_mutex gGUIRegistryMutex;
+using RecursiveLock = std::lock_guard<std::recursive_mutex>;
+using TryRecursiveLock = std::unique_lock<std::recursive_mutex>;
+
+}
+#endif
 
 static t_class* faust_class;
 
@@ -182,6 +196,8 @@ typedef struct faust
     dsp* m_dsp;
 #ifdef MC_VERSION
     dsp* m_mc_dsp;
+    long m_mc_inputs;      // hardware inputs, kept to rebuild m_mc_dsp
+    long m_mc_vector_size; // max vector size, kept to rebuild m_mc_dsp
 #endif
     void* m_control_outlet;
     char* m_json;
@@ -205,16 +221,66 @@ typedef struct faust
 void faust_create_jsui(t_faust* x);
 void faust_make_json(t_faust* x);
 
+#ifdef MC_VERSION
+/*--------------------------------------------------------------------------*/
+// The multichannel adapter borrows x->m_dsp, so it has to be rebuilt whenever
+// that DSP is replaced. Does nothing until faust_dsp64 has given the actual
+// channel count and vector size.
+void faust_build_mc_dsp(t_faust* x)
+{
+    delete x->m_mc_dsp;
+    x->m_mc_dsp = nullptr;
+    if (x->m_dsp && x->m_mc_vector_size > 0) {
+        // x->m_mc_dsp will not delete the x->m_dsp object
+        x->m_mc_dsp = new dsp_adapter(x->m_dsp, x->m_mc_inputs, x->m_Outputs,
+                                      x->m_mc_vector_size, false);
+    }
+}
+#endif
+
 /*--------------------------------------------------------------------------*/
 void faust_allocate(t_faust* x, int nvoices)
 {
-    // Delete old
-    delete x->m_dsp;
-    delete x->m_dspUI;
-    if (x->m_savedUI) {
+    // Save controller values while their zones still belong to a live DSP.
+    if (x->m_savedUI && x->m_dsp) {
         x->m_savedUI->save();
+        x->m_savedUI->unbind();
     }
-    x->m_dspUI = new mspUI();
+
+    delete x->m_dspUI;
+    x->m_dspUI = nullptr;
+
+    // Releasing a polyphonic DSP calls back into its MidiUI to unregister the
+    // DSP. Consequently MidiUI must outlive the old DSP, but must itself be
+    // removed before the new DSP is attached. Keep the process-wide GUI
+    // registry locked throughout that ordered teardown.
+#if defined(MIDICTRL) || defined(OSCCTRL)
+    {
+        RecursiveLock gui_lock(gGUIRegistryMutex);
+    #ifdef OSCCTRL
+        delete x->m_oscInterface;
+        x->m_oscInterface = nullptr;
+    #endif
+    #ifdef MC_VERSION
+        // The multichannel adapter borrows m_dsp and must die before it.
+        delete x->m_mc_dsp;
+        x->m_mc_dsp = nullptr;
+    #endif
+        delete x->m_dsp;
+        x->m_dsp = nullptr;
+    #ifdef MIDICTRL
+        delete x->m_midiUI;
+        x->m_midiUI = nullptr;
+    #endif
+    }
+#else
+    #ifdef MC_VERSION
+        delete x->m_mc_dsp;
+        x->m_mc_dsp = nullptr;
+    #endif
+    delete x->m_dsp;
+    x->m_dsp = nullptr;
+#endif
     
     if (nvoices > 0) {
     #ifdef POST
@@ -232,16 +298,6 @@ void faust_allocate(t_faust* x, int nvoices)
         std::string error;
         x->m_dsp = createSRAdapter<FAUSTFLOAT>(new mydsp(), error, DOWN_SAMPLING, UP_SAMPLING, FILTER_TYPE);
     }
-    
-#ifdef MIDICTRL
-    x->m_dsp->buildUserInterface(x->m_midiUI);
-#endif
-  
-        // Restore saved UI to new DSP mapping
-    if (x->m_savedUI) {
-        x->m_dsp->buildUserInterface(x->m_savedUI);
-        x->m_savedUI->load();
-    }
 
     // Possible sample adaptation
     if (sizeof(FAUSTFLOAT) == 4) {
@@ -254,13 +310,33 @@ void faust_allocate(t_faust* x, int nvoices)
     
     // Initialize at the system's sampling rate
     x->m_dsp->init(long(sys_getsr()));
+
+#ifdef MIDICTRL
+    // A MidiUI cannot be reused: all of its items and zone-map entries point
+    // into the DSP for which it was built.
+    {
+        RecursiveLock gui_lock(gGUIRegistryMutex);
+        x->m_midiUI = new MidiUI(x->m_midiHandler);
+        x->m_dsp->buildUserInterface(x->m_midiUI);
+    }
+#endif
     
     // Initialize User Interface (here connnection with controls)
+    x->m_dspUI = new mspUI();
     x->m_dsp->buildUserInterface(x->m_dspUI);
     
 #ifdef SOUNDFILE
     x->m_dsp->buildUserInterface(x->m_soundInterface);
 #endif
+
+    // Rebind the saved-state entries to the new zones, then restore the
+    // values captured before the old DSP was destroyed. This has to happen
+    // after init(), which resets every DSP control to its default value.
+    if (x->m_savedUI) {
+        x->m_dsp->buildUserInterface(x->m_savedUI);
+        x->m_savedUI->removeUnbound();
+        x->m_savedUI->load();
+    }
     
     // Prepare JSON
     faust_make_json(x);
@@ -268,12 +344,10 @@ void faust_allocate(t_faust* x, int nvoices)
     // Send JSON to JS script
     faust_create_jsui(x);
     
-#ifdef OSCCTRL
-    x->m_oscInterface = NULL;
+#ifdef MC_VERSION
+    // Recreate the adapter for the new DSP when channel setup is available.
+    faust_build_mc_dsp(x);
 #endif
-    
-    // Load old controller state
-    x->m_dsp->buildUserInterface(x->m_savedUI);
 }
 
 /*--------------------------------------------------------------------------*/
@@ -441,6 +515,10 @@ void* faust_new(t_symbol* s, short ac, t_atom* av)
     string bundle_path_str = SoundUI::getBinaryPathFrom(meta3.fName);
     if (bundle_path_str == "") {
         post("Bundle_path '%s' cannot be found!", meta3.fName.c_str());
+    } else {
+        // faust2max6 puts the soundfiles there: a bundle whose root holds
+        // unsealed contents cannot be code signed
+        bundle_path_str += "/Contents/Resources";
     }
     x->m_soundInterface = new SoundUI(bundle_path_str, -1, nullptr, sizeof(FAUSTFLOAT) == 8);
 #endif
@@ -452,6 +530,11 @@ void* faust_new(t_symbol* s, short ac, t_atom* av)
     x->m_dsp = NULL;
 #ifdef MC_VERSION
     x->m_mc_dsp = NULL;
+    x->m_mc_inputs = 0;
+    x->m_mc_vector_size = 0;
+#endif
+#ifdef OSCCTRL
+    x->m_oscInterface = NULL;
 #endif
     x->m_json = NULL;
     x->m_mute = false;
@@ -460,7 +543,8 @@ void* faust_new(t_symbol* s, short ac, t_atom* av)
 #ifdef MIDICTRL
     x->m_midi_outlet = outlet_new((t_pxobject*)x, NULL);
     x->m_midiHandler = new max_midi(x->m_midi_outlet);
-    x->m_midiUI = new MidiUI(x->m_midiHandler);
+    // faust_allocate creates and binds MidiUI after the DSP is initialized.
+    x->m_midiUI = nullptr;
 #endif
     
     faust_allocate(x, nvoices);
@@ -518,6 +602,10 @@ void faust_osc(t_faust* x, t_symbol* s, short ac, t_atom* av)
             return;
         }
         if (systhread_mutex_lock(x->m_mutex) == MAX_ERR_NONE) {
+            
+            // Both the destruction and the construction below mutate the
+            // process-wide GUI registry, which x->m_mutex does not cover.
+            RecursiveLock gui_lock(gGUIRegistryMutex);
             
             delete x->m_oscInterface;
             
@@ -692,7 +780,15 @@ long faust_multichanneloutputs(t_faust* x, long outletindex)
 /*--------------------------------------------------------------------------*/
 void faust_free(t_faust* x)
 {
+#if defined(MIDICTRL) || defined(OSCCTRL)
+    // Keep the GUI registry stable while this instance's entries are removed.
+    RecursiveLock gui_lock(gGUIRegistryMutex);
+#endif
     dsp_free((t_pxobject*)x);
+#ifdef MC_VERSION
+    // The adapter borrows x->m_dsp, so release it first
+    delete x->m_mc_dsp;     x->m_mc_dsp = nullptr;
+#endif
     delete x->m_dsp;        x->m_dsp = nullptr;
     delete x->m_dspUI;      x->m_dspUI = nullptr;
     delete x->m_savedUI;    x->m_savedUI = nullptr;
@@ -737,7 +833,12 @@ void faust_perform64(t_faust* x, t_object* dsp64, double** ins, long numins, dou
             faust_dump_outputs(x);
         }
     #if defined(MIDICTRL) || defined(OSCCTRL)
-        GUI::updateAllGuis();
+        // Do not ever block the audio callback. A concurrent UI reconfiguration
+        // in another instance simply defers this refresh to a later block.
+        TryRecursiveLock gui_lock(gGUIRegistryMutex, std::try_to_lock);
+        if (gui_lock.owns_lock()) {
+            GUI::updateAllGuis();
+        }
     #endif
         systhread_mutex_unlock(x->m_mutex);
     } else {
@@ -754,9 +855,9 @@ void faust_dsp64(t_faust* x, t_object* dsp64, short* count, double samplerate, l
 #ifdef MC_VERSION
     // We need to know the real number of inputs to adapt faust_perform64
     intptr_t inputs = (intptr_t)object_method(dsp64, gensym("getnuminputchannels"), x, 0);
-    delete x->m_mc_dsp;
-    // x->m_mc_dsp will not delete the x->m_dsp object
-    x->m_mc_dsp = new dsp_adapter(x->m_dsp, inputs, x->m_Outputs, maxvectorsize, false);
+    x->m_mc_inputs = long(inputs);
+    x->m_mc_vector_size = maxvectorsize;
+    faust_build_mc_dsp(x);
 #endif
     object_method(dsp64, gensym("dsp_add64"), x, faust_perform64, 0, NULL);
 }

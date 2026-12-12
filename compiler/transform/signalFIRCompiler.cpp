@@ -20,12 +20,14 @@
  ************************************************************************/
 
 #include "signalFIRCompiler.hh"
+#include "xtendedCodegen.hh"
 #include "compatibility.hh"  // For basename, pathToContent
 #include "xtended.hh"
 
 #include <iostream>
 #include <string>
 #include <vector>
+#include "global.hh"
 
 using namespace std;
 
@@ -59,7 +61,7 @@ using namespace std;
 //
 //----------------------------------------------------------------------
 
-void SignalFIRCompiler::compileXtended(Tree sig, xtended* xt)
+void SignalFIRCompiler::compileXtended(Tree sig, xtendedCodegen* xt)
 {
     list<ValueInst*>       args;
     vector<Typed::VarType> atypes;
@@ -443,7 +445,7 @@ void SignalFIRCompiler::visit(Tree sig)
      }
      */
 
-    if (xtended* xt = (xtended*)getUserData(sig)) {
+    if (xtendedCodegen* xt = static_cast<xtendedCodegen*>((xtended*)sigXtendedData(sig))) {
         compileXtended(sig, xt);
     } else if (isSigInt(sig, &i_val)) {
         compileSigInt(sig, i_val);
@@ -550,9 +552,10 @@ void SignalFIRCompiler::compile()
         self(out_sig);
         // Get compiled value and store in the output
         ValueInst* res = popRes();
-        writeStatement(out_sig, IB::genStoreArrayFunArgsVar(
-                                    gGlobal->getFreshID("output"), IB::genLoadLoopVar("sample"),
-                                    genCastedOutput(getCertifiedSigType(out_sig)->nature(), res)));
+        std::string outname = gGlobal->getFreshID("output");
+        ValueInst*  casted  = genCastedOutput(getCertifiedSigType(out_sig)->nature(), res);
+        writeStatement(out_sig, IB::genStoreArrayFunArgsVar(outname, IB::genLoadLoopVar("sample"),
+                                                            casted));
         // Compile next output
         output_list = tl(output_list);
     }

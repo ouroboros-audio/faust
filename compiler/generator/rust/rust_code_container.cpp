@@ -204,7 +204,7 @@ void RustCodeContainer::produceLibMBlob()
         tab(n, *fOut);
         *fOut << "mod ffi {";
         tab(n + 1, *fOut);
-        *fOut << "use core::ffi::c_float;";
+        *fOut << "use core::ffi::{c_float, c_double};";
         tab(n + 1, *fOut);
         *fOut << "// Conditionally compile the link attribute only on non-Windows platforms";
         tab(n + 1, *fOut);
@@ -215,6 +215,8 @@ void RustCodeContainer::produceLibMBlob()
         *fOut << "pub fn remainderf(from: c_float, to: c_float) -> c_float;";
         tab(n + 2, *fOut);
         *fOut << "pub fn rintf(val: c_float) -> c_float;";
+        tab(n + 2, *fOut);
+        *fOut << "pub fn rint(val: c_double) -> c_double;";
         tab(n + 1, *fOut);
         *fOut << "}";
         tab(n, *fOut);
@@ -283,6 +285,14 @@ void RustCodeContainer::produceLibMBlob()
         tab(n, *fOut);
         *fOut << "}";
         tab(n, *fOut);
+        /*
+        tab(n, *fOut);
+        *fOut << "fn remainder_f64(a: f64, b: f64) -> f64 { let n = (a/b).round(); a - b*n }";
+        tab(n, *fOut);
+        */
+    }
+    // Integer powers use double precision even in a single precision DSP.
+    if (gGlobal->gFloatSize == 1 || gGlobal->gFloatSize == 2) {
         *fOut << "fn rint(val: f64) -> f64 {";
         tab(n + 1, *fOut);
         *fOut << "#[cfg(not(target_arch = \"wasm32\"))] // non-wasm targets use ffi bindings";
@@ -295,11 +305,6 @@ void RustCodeContainer::produceLibMBlob()
         tab(n, *fOut);
         *fOut << "}";
         tab(n, *fOut);
-        /*
-        tab(n, *fOut);
-        *fOut << "fn remainder_f64(a: f64, b: f64) -> f64 { let n = (a/b).round(); a - b*n }";
-        tab(n, *fOut);
-        */
     }
     tab(n, *fOut);
 }
@@ -369,16 +374,23 @@ void RustCodeContainer::produceFaustDspBlob()
 void RustCodeContainer::produceClass()
 {
     if (gGlobal->gInlineTable) {
-        // merge the subcontainers before we generate 
+        // merge the subcontainers before we generate
         // the dsp struct
         mergeSubContainers();
     } else {
-        // Initialize fStaticVarNames by collecting static vars from global declarations.
+        // Initialize fStaticVarNames by collecting static vars from global declarations, those
+        // of the program and those of the generator containers, where a table is declared with
+        // the class of its generator (generateSubContainers prints them)
         CollectStaticVarsVisitor collectStaticVarsVisitor{};
         generateGlobalDeclarations(&collectStaticVarsVisitor);
+        for (const auto& it : fSubContainers) {
+            it->generateGlobalDeclarations(&collectStaticVarsVisitor);
+        }
         fStaticVarNames = collectStaticVarsVisitor.getStaticVarNames();
         fCodeProducer.setVarsRequiringGuards(toUnorderedSet(fStaticVarNames));
     }
+
+    collectSoundfiles();
 
     int n = 0;
     if (gGlobal->gReprC) {
@@ -403,7 +415,7 @@ void RustCodeContainer::produceClass()
         // because we want to be able to add derive macros to the dsp struct via architecture file
         // we need to keep the code for sub containers after the struct.
         generateSubContainers();
-    } 
+    }
     // Functions
     tab(n, *fOut);
     fCodeProducer.Tab(n);
@@ -416,6 +428,8 @@ void RustCodeContainer::produceClass()
     *fOut << "pub const FAUST_ACTIVES: usize = " << fNumActives << ";";
     tab(n, *fOut);
     *fOut << "pub const FAUST_PASSIVES: usize = " << fNumPassives << ";";
+    tab(n, *fOut);
+    *fOut << "pub const FAUST_SOUNDFILES: usize = " << fNumSoundfiles << ";";
     tab(n, *fOut);
 
     tab(n, *fOut);
@@ -451,7 +465,7 @@ void RustCodeContainer::produceClass()
     }
     tab(n + 2, *fOut);
     *fOut << fKlassName << " {";
-    RustInitFieldsVisitor initializer(fOut, n + 3);
+    RustInitFieldsVisitor initializer(fOut, n + 3, &fSoundfiles);
     generateDeclarations(&initializer);
     tab(n + 2, *fOut);
     *fOut << "}";
@@ -576,6 +590,7 @@ void RustCodeContainer::produceClass()
     UserInterfaceParameterMapping parameterMappingVisitor;
     fUserInterfaceInstructions->accept(&parameterMappingVisitor);
     auto parameterLookup = parameterMappingVisitor.getParameterLookup();
+    auto soundfileZones  = parameterMappingVisitor.getSoundfileZones();
 
     // User interface (non-static method)
     tab(n + 1, *fOut);
@@ -598,7 +613,10 @@ void RustCodeContainer::produceClass()
     *fOut << "}";
 
     // Parameter getter/setter
-    produceParameterGetterSetter(n + 1, parameterLookup);
+    produceParameterGetterSetter(n + 1, parameterLookup, soundfileZones);
+    if (!soundfileZones.empty()) {
+        produceSoundfileSetter(n + 1, parameterLookup, soundfileZones);
+    }
 
     // Control
     if (gGlobal->gExtControl) {
@@ -646,7 +664,7 @@ void RustCodeContainer::produceMetadata(int n)
         } else {
             // But the "author" meta data is accumulated, the upper level becomes the main author
             // and sub-levels become "contributor"
-            for (set<Tree>::iterator j = i.second.begin(); j != i.second.end(); j++) {
+            for (set<Tree, treeorder>::iterator j = i.second.begin(); j != i.second.end(); j++) {
                 if (j == i.second.begin()) {
                     tab(n + 1, *fOut);
                     *fOut << "m.declare(\"" << *(i.first) << "\", r" << **j << ");";
@@ -675,7 +693,55 @@ void RustCodeContainer::produceInfoFunctions(int tabs, const string& classname, 
         ->accept(&fCodeProducer);
 }
 
-void RustCodeContainer::produceParameterGetterSetter(int tabs, map<string, int> parameterLookup)
+/*
+ Soundfile caches can be declared and set in the struct fields (-ec), in control(), in compute()
+ or frame(): every block that can hold one is collected before any code is generated.
+*/
+void RustCodeContainer::collectSoundfiles()
+{
+    fUserInterfaceInstructions->accept(&fSoundfiles);
+    if (!fSoundfiles.hasZones()) {
+        return;
+    }
+    fDeclarationInstructions->accept(&fSoundfiles);
+    fControlDeclarationInstructions->accept(&fSoundfiles);
+    fComputeBlockInstructions->accept(&fSoundfiles);
+    fPostComputeBlockInstructions->accept(&fSoundfiles);
+    fSoundfiles.resolve();
+    fCodeProducer.setSoundfiles(&fSoundfiles);
+}
+
+/*
+ The host loads the soundfile named by the URL that 'add_soundfile' gives with the same index,
+ then installs it here. The previous soundfile is given back, so that the host can drop it
+ outside of the audio thread. An index that is not a soundfile gives the new one back unused.
+*/
+void RustCodeContainer::produceSoundfileSetter(int tabs, const map<string, int>& parameterLookup,
+                                               const set<string>& soundfileZones)
+{
+    tab(tabs, *fOut);
+    tab(tabs, *fOut);
+    *fOut << "pub fn set_soundfile(&mut self, param: ParamIndex, soundfile: Soundfile<FaustFloat>) "
+             "-> Result<Soundfile<FaustFloat>, Soundfile<FaustFloat>> {";
+    tab(tabs + 1, *fOut);
+    *fOut << "match param.0 {";
+    for (const auto& paramPair : parameterLookup) {
+        if (soundfileZones.count(paramPair.first)) {
+            tab(tabs + 2, *fOut);
+            *fOut << paramPair.second << " => Ok(std::mem::replace(&mut self." << paramPair.first
+                  << ", soundfile)),";
+        }
+    }
+    tab(tabs + 2, *fOut);
+    *fOut << "_ => Err(soundfile),";
+    tab(tabs + 1, *fOut);
+    *fOut << "}";
+    tab(tabs, *fOut);
+    *fOut << "}";
+}
+
+void RustCodeContainer::produceParameterGetterSetter(int tabs, map<string, int> parameterLookup,
+                                                     const set<string>& soundfileZones)
 {
     // Add `get_param`
     tab(tabs, *fOut);
@@ -686,6 +752,9 @@ void RustCodeContainer::produceParameterGetterSetter(int tabs, map<string, int> 
     for (const auto& paramPair : parameterLookup) {
         const auto fieldName = paramPair.first;
         const auto index     = paramPair.second;
+        if (soundfileZones.count(fieldName)) {
+            continue;
+        }
         tab(tabs + 2, *fOut);
         *fOut << index << " => Some(self." << fieldName << "),";
     }
@@ -705,6 +774,9 @@ void RustCodeContainer::produceParameterGetterSetter(int tabs, map<string, int> 
     for (const auto& paramPair : parameterLookup) {
         const auto fieldName = paramPair.first;
         const auto index     = paramPair.second;
+        if (soundfileZones.count(fieldName)) {
+            continue;
+        }
         tab(tabs + 2, *fOut);
         *fOut << index << " => { self." << fieldName << " = value }";
     }

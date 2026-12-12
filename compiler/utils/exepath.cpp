@@ -19,18 +19,17 @@
  ************************************************************************
  ************************************************************************/
 
-#include <array>
 #include <cstdio>
-#include <memory>
+#include <cstdlib>
 #include <regex>
-#include <sstream>
 #include <string>
 
-#ifdef WIN32
+#ifdef _WIN32
 #include <windows.h>
 #define kPSEP '\\'
 #else
 #include <libgen.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #define GetCurrentDir getcwd
 #define kPSEP '/'
@@ -66,7 +65,7 @@ string exepath::stripPath(const string& path)
     return (stripped == path) ? path : stripPath(stripped);
 }
 
-#ifdef WIN32
+#ifdef _WIN32
 //-----------------------------------------------------------------
 string exepath::resolvelink(const string& path)
 {
@@ -75,25 +74,22 @@ string exepath::resolvelink(const string& path)
 #else
 
 //-----------------------------------------------------------------
+// follows every level of symbolic links (/usr/bin/faust -> /etc/alternatives/faust
+// -> /usr/bin/faust-x.y.z), relative or absolute, and removes . and .. components
 string exepath::resolvelink(const string& path)
 {
-    char    buff[FILENAME_MAX + 1];
-    ssize_t n = readlink(path.c_str(), buff, FILENAME_MAX);
-    if (n > 0) {
-        buff[n]       = 0;
-        bool relative = (buff[0] != '/');
-        if (relative) {  // this is a relative link
-            string tmp = dirup(path);
-            return (tmp[0] == '/') ? stripPath(tmp + "/" + buff) : relative2absolute(buff);
-        }
-        return buff;
+    char* real = realpath(path.c_str(), nullptr);
+    if (!real) {
+        return "";
     }
-    return "";
+    string resolved = real;
+    free(real);
+    return resolved;
 }
 
 #endif
 
-#ifdef WIN32
+#ifdef _WIN32
 //-----------------------------------------------------------------
 string exepath::get(const string& name)
 {
@@ -104,21 +100,31 @@ string exepath::get(const string& name)
 
 #else
 //-----------------------------------------------------------------
-// exec any command and get the result from a pipe
-static std::string exec(const string& cmd)
+// searches PATH for an executable file, as 'command -v' does, but without
+// running a shell or which(1), which is deprecated on some systems and then
+// prints a warning on stderr at every faust invocation
+static string searchPath(const string& name)
 {
-    std::array<char, FILENAME_MAX> buffer;
-    std::string                    result;
-    std::shared_ptr<FILE>          pipe(popen(cmd.c_str(), "r"), pclose);
-    if (!pipe) {
+    const char* env = getenv("PATH");
+    if (!env) {
         return "";
     }
-    while (!feof(pipe.get())) {
-        if (fgets(buffer.data(), FILENAME_MAX, pipe.get()) != nullptr) {
-            result += buffer.data();
+    string paths = env;
+    for (size_t start = 0, end; start <= paths.size(); start = end + 1) {
+        end = paths.find(':', start);
+        if (end == string::npos) {
+            end = paths.size();
+        }
+        // an empty PATH entry stands for the current directory
+        string      dir  = paths.substr(start, end - start);
+        string      file = dir.empty() ? name : dir + kPSEP + name;
+        struct stat st;
+        if (stat(file.c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
+            access(file.c_str(), X_OK) == 0) {
+            return file;
         }
     }
-    return result;
+    return "";
 }
 
 static string GetCurrentWorkingDir()
@@ -136,14 +142,14 @@ string exepath::relative2absolute(const string& path)
 
     string pwd = GetCurrentWorkingDir();
     // the next line removes the form "./"
-    string tmp = (path[1] == kPSEP) ? path.substr(2) : path;
+    string tmp = (path[0] == '.' && path[1] == kPSEP) ? path.substr(2) : path;
     return stripPath(pwd + kPSEP + tmp);
 }
 
 //-----------------------------------------------------------------
 string exepath::get(const string& argv0)
 {
-#ifdef WIN32
+#ifdef _WIN32
     if (argv0[1] == ':') {  // with msys, argv[0] is the full path name
         string path = dirup(argv0);
         return (path.back() != kPSEP) ? path + kPSEP : path;
@@ -154,23 +160,20 @@ string exepath::get(const string& argv0)
         // app call is relative to the current location
         which = relative2absolute(argv0);
     } else {
-        stringstream cmd;
-        cmd << "which " << argv0;
-        which = exec(cmd.str());
+        which = searchPath(argv0);
         if (which.empty()) {
             return "";
         }
-        if (which.back() == '\n') {
-            which.pop_back();
-        }
+        which = relative2absolute(which);
     }
     string target = resolvelink(which);
     if (!target.empty()) {
         which = target;
     }
 
+    // dirup("/faust") is "", the root directory
     string path = dirup(which);
-    return (path.back() != kPSEP) ? path + kPSEP : path;
+    return (path.empty() || path.back() != kPSEP) ? path + kPSEP : path;
 }
 #endif
 

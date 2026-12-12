@@ -19,7 +19,7 @@
  ************************************************************************
  ************************************************************************/
 
-#ifdef WIN32
+#ifdef _WIN32
 #pragma warning(disable : 4141 4146 4244 4267 4275 4800)
 // # define strdup _strdup
 #endif
@@ -52,7 +52,7 @@ using namespace llvm;
 using namespace std;
 
 // Used by LLVM backend (for now)
-Soundfile* dynamic_defaultsound = new Soundfile(MAX_CHAN);
+Soundfile* dynamic_defaultsound = new Soundfile();
 
 #define LLVM_BACKEND_NAME "Faust LLVM backend"
 

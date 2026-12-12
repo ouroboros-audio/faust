@@ -60,6 +60,7 @@ static Tree   eval(Tree exp, Tree visited, Tree localValEnv);
 static Tree   realeval(Tree exp, Tree visited, Tree localValEnv);
 static Tree   revEvalList(Tree lexp, Tree visited, Tree localValEnv);
 static Tree   applyList(Tree fun, Tree larg);
+static Tree   realApplyList(Tree fun, Tree larg);
 static Tree   iteratePar(Tree var, int num, Tree body, Tree visited, Tree localValEnv);
 static Tree   iterateSeq(Tree id, int num, Tree body, Tree visited, Tree localValEnv);
 static Tree   iterateSum(Tree id, int num, Tree body, Tree visited, Tree localValEnv);
@@ -106,8 +107,12 @@ Tree evalprocess(Tree eqlist)
 {
     // Init stack overflow detector
     gGlobal->gStackOverflowDetector = stackOverflowDetector(MAX_STACK_SIZE);
-    Tree b = a2sb(eval(boxIdent(gGlobal->gProcessName.c_str()), gGlobal->nil,
-                       pushMultiClosureDefs(eqlist, gGlobal->nil, gGlobal->nil)));
+    // Every call below that used to build two trees among its arguments now
+    // builds them one statement at a time, left to right : C++ leaves the order
+    // of arguments to the compiler, and the serials recorded that order.
+    Tree pid  = boxIdent(gGlobal->gProcessName.c_str());
+    Tree penv = pushMultiClosureDefs(eqlist, gGlobal->nil, gGlobal->nil);
+    Tree b    = a2sb(eval(pid, gGlobal->nil, penv));
 
     if (gGlobal->gSimplifyDiagrams) {
         b = boxSimplification(b);
@@ -260,6 +265,18 @@ static Tree real_a2sb(Tree exp)
     }
 }
 
+// Why: eval(box, env) is memoized on 'box', but the same 'box' is routinely evaluated under many
+// distinct 'env' (e.g. par(i,N,...) grids), and env is the argument that actually varies here.
+// Using property<Tree> directly would fold 'env' into a fresh hashconsed key tree on every call,
+// piling all of them onto the same box's property list (a real case reached 56000+ entries on one
+// node). property2 nests a small map on 'box' instead, so a given box carries a single property
+// entry no matter how many env it has been evaluated under, and no compound key tree is minted.
+//
+// How: the binary cache is owned by global, so it has the same lifetime as one compiler session.
+// Keeping it as a function-local static would leave raw Tree keys from a previous compilation in
+// libfaust multi-compilation processes after global::destroy() has deleted the corresponding
+// CTree objects.
+
 /**
  * Set the value of box in the environment env.
  *
@@ -269,7 +286,7 @@ static Tree real_a2sb(Tree exp)
  */
 static void setEvalProperty(Tree box, Tree env, Tree value)
 {
-    setProperty(box, tree(gGlobal->EVALPROPERTY, env), value);
+    gGlobal->gEvalMemo->set(box, env, value);
 }
 
 /**
@@ -282,7 +299,7 @@ static void setEvalProperty(Tree box, Tree env, Tree value)
  */
 static bool getEvalProperty(Tree box, Tree env, Tree& value)
 {
-    return getProperty(box, tree(gGlobal->EVALPROPERTY, env), value);
+    return gGlobal->gEvalMemo->get(box, env, value);
 }
 
 /**
@@ -406,16 +423,24 @@ static Tree realeval(Tree exp, Tree visited, Tree localValEnv)
         return re;
 
     } else if (isBoxPar(exp, e1, e2)) {
-        return boxPar(eval(e1, visited, localValEnv), eval(e2, visited, localValEnv));
+        Tree v1 = eval(e1, visited, localValEnv);
+        Tree v2 = eval(e2, visited, localValEnv);
+        return boxPar(v1, v2);
 
     } else if (isBoxRec(exp, e1, e2)) {
-        return boxRec(eval(e1, visited, localValEnv), eval(e2, visited, localValEnv));
+        Tree v1 = eval(e1, visited, localValEnv);
+        Tree v2 = eval(e2, visited, localValEnv);
+        return boxRec(v1, v2);
 
     } else if (isBoxSplit(exp, e1, e2)) {
-        return boxSplit(eval(e1, visited, localValEnv), eval(e2, visited, localValEnv));
+        Tree v1 = eval(e1, visited, localValEnv);
+        Tree v2 = eval(e2, visited, localValEnv);
+        return boxSplit(v1, v2);
 
     } else if (isBoxMerge(exp, e1, e2)) {
-        return boxMerge(eval(e1, visited, localValEnv), eval(e2, visited, localValEnv));
+        Tree v1 = eval(e1, visited, localValEnv);
+        Tree v2 = eval(e2, visited, localValEnv);
+        return boxMerge(v1, v2);
 
         // Modules
         //--------
@@ -448,16 +473,18 @@ static Tree realeval(Tree exp, Tree visited, Tree localValEnv)
     } else if (isBoxComponent(exp, label)) {
         const char* fname = tree2str(label);
         Tree        eqlst = gGlobal->gReader.expandList(gGlobal->gReader.getList(fname));
-        Tree        res   = closure(boxIdent("process"), gGlobal->nil, gGlobal->nil,
-                                    pushMultiClosureDefs(eqlst, gGlobal->nil, gGlobal->nil));
+        Tree        pid   = boxIdent("process");
+        Tree        penv  = pushMultiClosureDefs(eqlst, gGlobal->nil, gGlobal->nil);
+        Tree        res   = closure(pid, gGlobal->nil, gGlobal->nil, penv);
         setDefNameProperty(res, label);
         return res;
 
     } else if (isBoxLibrary(exp, label)) {
         const char* fname = tree2str(label);
         Tree        eqlst = gGlobal->gReader.expandList(gGlobal->gReader.getList(fname));
-        Tree        res   = closure(boxEnvironment(), gGlobal->nil, gGlobal->nil,
-                                    pushMultiClosureDefs(eqlst, gGlobal->nil, gGlobal->nil));
+        Tree        benv  = boxEnvironment();
+        Tree        penv  = pushMultiClosureDefs(eqlst, gGlobal->nil, gGlobal->nil);
+        Tree        res   = closure(benv, gGlobal->nil, gGlobal->nil, penv);
         setDefNameProperty(res, label);
         return res;
 
@@ -482,57 +509,70 @@ static Tree realeval(Tree exp, Tree visited, Tree localValEnv)
         const char* l1 = tree2str(label);
         string      s1 = evalLabel(l1, visited, localValEnv);
         Tree        l2 = tree(s1.c_str());
-        Tree        w  = (boxVSlider(l2, tree(eval2double(cur, visited, localValEnv)),
-                                     tree(eval2double(lo, visited, localValEnv)),
-                                     tree(eval2double(hi, visited, localValEnv)),
-                                     tree(eval2double(step, visited, localValEnv))));
+        Tree        vcur  = tree(eval2double(cur, visited, localValEnv));
+        Tree        vlo   = tree(eval2double(lo, visited, localValEnv));
+        Tree        vhi   = tree(eval2double(hi, visited, localValEnv));
+        Tree        vstep = tree(eval2double(step, visited, localValEnv));
+        Tree        w     = boxVSlider(l2, vcur, vlo, vhi, vstep);
         return w;
 
     } else if (isBoxHSlider(exp, label, cur, lo, hi, step)) {
         const char* l1 = tree2str(label);
         string      s1 = evalLabel(l1, visited, localValEnv);
         Tree        l2 = tree(s1.c_str());
-        Tree        w  = (boxHSlider(l2, tree(eval2double(cur, visited, localValEnv)),
-                                     tree(eval2double(lo, visited, localValEnv)),
-                                     tree(eval2double(hi, visited, localValEnv)),
-                                     tree(eval2double(step, visited, localValEnv))));
+        Tree        vcur  = tree(eval2double(cur, visited, localValEnv));
+        Tree        vlo   = tree(eval2double(lo, visited, localValEnv));
+        Tree        vhi   = tree(eval2double(hi, visited, localValEnv));
+        Tree        vstep = tree(eval2double(step, visited, localValEnv));
+        Tree        w     = boxHSlider(l2, vcur, vlo, vhi, vstep);
         return w;
 
     } else if (isBoxNumEntry(exp, label, cur, lo, hi, step)) {
         const char* l1 = tree2str(label);
         string      s1 = evalLabel(l1, visited, localValEnv);
         Tree        l2 = tree(s1.c_str());
-        Tree        w  = (boxNumEntry(l2, tree(eval2double(cur, visited, localValEnv)),
-                                      tree(eval2double(lo, visited, localValEnv)),
-                                      tree(eval2double(hi, visited, localValEnv)),
-                                      tree(eval2double(step, visited, localValEnv))));
+        Tree        vcur  = tree(eval2double(cur, visited, localValEnv));
+        Tree        vlo   = tree(eval2double(lo, visited, localValEnv));
+        Tree        vhi   = tree(eval2double(hi, visited, localValEnv));
+        Tree        vstep = tree(eval2double(step, visited, localValEnv));
+        Tree        w     = boxNumEntry(l2, vcur, vlo, vhi, vstep);
         return w;
 
     } else if (isBoxSoundfile(exp, label, chan)) {
         const char* l1 = tree2str(label);
         string      l2 = evalLabel(l1, visited, localValEnv);
-        return boxSoundfile(tree(l2.c_str()), tree(eval2int(chan, visited, localValEnv)));
+        Tree lab = tree(l2.c_str());
+        Tree ch  = tree(eval2int(chan, visited, localValEnv));
+        return boxSoundfile(lab, ch);
 
     } else if (isBoxVGroup(exp, label, arg)) {
         const char* l1 = tree2str(label);
         string      l2 = evalLabel(l1, visited, localValEnv);
-        return boxVGroup(tree(l2.c_str()), eval(arg, visited, localValEnv));
+        Tree lab = tree(l2.c_str());
+        Tree v   = eval(arg, visited, localValEnv);
+        return boxVGroup(lab, v);
 
     } else if (isBoxHGroup(exp, label, arg)) {
         const char* l1 = tree2str(label);
         string      l2 = evalLabel(l1, visited, localValEnv);
-        return boxHGroup(tree(l2.c_str()), eval(arg, visited, localValEnv));
+        Tree lab = tree(l2.c_str());
+        Tree v   = eval(arg, visited, localValEnv);
+        return boxHGroup(lab, v);
 
     } else if (isBoxTGroup(exp, label, arg)) {
         const char* l1 = tree2str(label);
         string      l2 = evalLabel(l1, visited, localValEnv);
-        return boxTGroup(tree(l2.c_str()), eval(arg, visited, localValEnv));
+        Tree lab = tree(l2.c_str());
+        Tree v   = eval(arg, visited, localValEnv);
+        return boxTGroup(lab, v);
 
     } else if (isBoxHBargraph(exp, label, lo, hi)) {
         const char* l1 = tree2str(label);
         string      l2 = evalLabel(l1, visited, localValEnv);
-        return boxHBargraph(tree(l2.c_str()), tree(eval2double(lo, visited, localValEnv)),
-                            tree(eval2double(hi, visited, localValEnv)));
+        Tree lab = tree(l2.c_str());
+        Tree vlo = tree(eval2double(lo, visited, localValEnv));
+        Tree vhi = tree(eval2double(hi, visited, localValEnv));
+        return boxHBargraph(lab, vlo, vhi);
 
     } else if (isBoxMetadata(exp, e1, e2)) {
         gGlobal->gMetaDataSet[hd(e2)].insert(tl(e2));
@@ -541,8 +581,10 @@ static Tree realeval(Tree exp, Tree visited, Tree localValEnv)
     } else if (isBoxVBargraph(exp, label, lo, hi)) {
         const char* l1 = tree2str(label);
         string      l2 = evalLabel(l1, visited, localValEnv);
-        return boxVBargraph(tree(l2.c_str()), tree(eval2double(lo, visited, localValEnv)),
-                            tree(eval2double(hi, visited, localValEnv)));
+        Tree lab = tree(l2.c_str());
+        Tree vlo = tree(eval2double(lo, visited, localValEnv));
+        Tree vhi = tree(eval2double(hi, visited, localValEnv));
+        return boxVBargraph(lab, vlo, vhi);
 
         // Lambda calculus
         //----------------
@@ -555,7 +597,9 @@ static Tree realeval(Tree exp, Tree visited, Tree localValEnv)
         return eval(body, visited, pushMultiClosureDefs(expandedldef, visited, localValEnv));
 
     } else if (isBoxAppl(exp, fun, arg)) {
-        return applyList(eval(fun, visited, localValEnv), revEvalList(arg, visited, localValEnv));
+        Tree f    = eval(fun, visited, localValEnv);
+        Tree args = revEvalList(arg, visited, localValEnv);
+        return applyList(f, args);
 
     } else if (isBoxAbstr(exp)) {
         // it is an abstraction : return a closure
@@ -662,12 +706,20 @@ static Tree realeval(Tree exp, Tree visited, Tree localValEnv)
             // that we need to convert back to box expressions
             vector<int> w1, w2, wr;
             if (sigList2vecInt(ls1, w1) && sigList2vecInt(ls2, w2) && sigList2vecInt(lsr, wr)) {
+                if (w1[0] < 0 || w2[0] < 0) {
+                    evalerror(getDefFileProp(exp), getDefLineProp(exp),
+                              "invalid route expression, the number of inputs and outputs "
+                              "cannot be negative",
+                              exp);
+                }
                 // Convert wr into a parallel boxes of ints b
                 Tree b = boxInt(wr[o3 - 1]);
                 for (int j = o3 - 2; j >= 0; j--) {
                     b = boxPar(boxInt(wr[j]), b);
                 }
-                return boxRoute(boxInt(w1[0]), boxInt(w2[0]), b);
+                Tree n1 = boxInt(w1[0]);
+                Tree n2 = boxInt(w2[0]);
+                return boxRoute(n1, n2, b);
             } else {
                 Tree p;
                 // Allow pattern variables and wildcards in route patterns
@@ -841,10 +893,14 @@ static Tree patternSimplification(Tree pattern)
     if (isBoxNumeric(pattern, v)) {
         return v;
     } else if (isBoxPatternOpTernary(pattern, n, t1, t2, t3)) {
-        return tree(n, patternSimplification(t1), patternSimplification(t2),
-                    patternSimplification(t3));
+        Tree s1 = patternSimplification(t1);
+        Tree s2 = patternSimplification(t2);
+        Tree s3 = patternSimplification(t3);
+        return tree(n, s1, s2, s3);
     } else if (isBoxPatternOpBinary(pattern, n, t1, t2)) {
-        return tree(n, patternSimplification(t1), patternSimplification(t2));
+        Tree s1 = patternSimplification(t1);
+        Tree s2 = patternSimplification(t2);
+        return tree(n, s1, s2);
     } else {
         return pattern;
     }
@@ -1031,7 +1087,9 @@ static Tree iteratePar(Tree id, int num, Tree body, Tree visited, Tree localValE
 
     if (num == 0) {
         // zero iteration: return neutral circuit (0->0) for parallel composition
-        return boxRoute(boxInt(0), boxInt(0), boxPar(boxInt(0), boxInt(0)));
+        Tree z = boxInt(0);
+        Tree p = boxPar(z, z);
+        return boxRoute(z, z, p);
     } else {
         Tree res = eval(body, visited, pushValueDef(id, tree(num - 1), localValEnv));
         for (int i = num - 2; i >= 0; i--) {
@@ -1072,7 +1130,9 @@ static Tree neutralExpSeq(Tree id, Tree body, Tree visited, Tree localValEnv)
         }
         return bus;
     } else {
-        return boxRoute(boxInt(0), boxInt(0), boxPar(boxInt(0), boxInt(0)));
+        Tree z = boxInt(0);
+        Tree p = boxPar(z, z);
+        return boxRoute(z, z, p);
     }
 }
 
@@ -1121,12 +1181,16 @@ static Tree iterateSum(Tree id, int num, Tree body, Tree visited, Tree localValE
     FAUST_STATS_DO(gGlobal->gStats.fSumIterations += num);
 
     if (num == 0) {
-        return boxRoute(boxInt(0), boxInt(0), boxPar(boxInt(0), boxInt(0)));
+        Tree z = boxInt(0);
+        Tree p = boxPar(z, z);
+        return boxRoute(z, z, p);
     } else {
         Tree res = eval(body, visited, pushValueDef(id, tree(0), localValEnv));
         for (int i = 1; i < num; i++) {
-            res = boxSeq(boxPar(res, eval(body, visited, pushValueDef(id, tree(i), localValEnv))),
-                         boxPrim2(sigAdd));
+            Tree env = pushValueDef(id, tree(i), localValEnv);
+            Tree v   = eval(body, visited, env);
+            Tree p   = boxPar(res, v);
+            res      = boxSeq(p, boxPrim2(sigAdd));
         }
         return res;
     }
@@ -1149,12 +1213,16 @@ static Tree iterateProd(Tree id, int num, Tree body, Tree visited, Tree localVal
     FAUST_STATS_DO(gGlobal->gStats.fProdIterations += num);
 
     if (num == 0) {
-        return boxRoute(boxInt(0), boxInt(0), boxPar(boxInt(0), boxInt(0)));
+        Tree z = boxInt(0);
+        Tree p = boxPar(z, z);
+        return boxRoute(z, z, p);
     } else {
         Tree res = eval(body, visited, pushValueDef(id, tree(0), localValEnv));
         for (int i = 1; i < num; i++) {
-            res = boxSeq(boxPar(res, eval(body, visited, pushValueDef(id, tree(i), localValEnv))),
-                         boxPrim2(sigMul));
+            Tree env = pushValueDef(id, tree(i), localValEnv);
+            Tree v   = eval(body, visited, env);
+            Tree p   = boxPar(res, v);
+            res      = boxSeq(p, boxPrim2(sigMul));
         }
         return res;
     }
@@ -1224,7 +1292,40 @@ static Tree nwires(int n)
  * @param larg the list of arguments
  * @return the resulting expression in normal form
  */
+// the print budget (nodes and characters) of the argument in a synthesized
+// definition name f(arg) ; names printed within it are the same as before
+static const int kApplyNamePrintBudget = 4096;
+
+// Why: eval() memoizes on (expression, environment), so a recursive function
+// whose recursive calls are syntactically distinct but evaluate to the same
+// application is recomputed at every call site. ma.chebychev(n, x) is the
+// canonical case : its body calls chebychev(n-1, x) and chebychev(n-2, x) under
+// a different binding of 'n' at every level, so eval() keys never repeat and
+// the compile time grows like the Fibonacci sequence (measured: 0.24s at n=20,
+// 5.7s at n=26). applyList() is a pure function of the function box and the
+// already evaluated argument list (the environment and the visited list are
+// captured inside 'fun'), so memoizing it collapses those repeated
+// applications : each distinct application is computed once.
 static Tree applyList(Tree fun, Tree larg)
+{
+    if (isNil(larg)) {
+        return fun;
+    }
+    if (isBoxError(fun) || isBoxError(larg)) {
+        return boxError();
+    }
+
+    Tree result;
+    if (gGlobal->gApplyMemo->get(fun, larg, result)) {
+        return result;
+    }
+
+    result = realApplyList(fun, larg);
+    gGlobal->gApplyMemo->set(fun, larg, result);
+    return result;
+}
+
+static Tree realApplyList(Tree fun, Tree larg)
 {
     Tree abstr;
     Tree globalDefEnv;
@@ -1350,7 +1451,13 @@ static Tree applyList(Tree fun, Tree larg)
             stringstream s;
             s << tree2str(fname);
             if (!gGlobal->gSimpleNames) {
-                s << "(" << boxpp(arg) << ")";
+                // the argument is a shared DAG : printed as a tree it can be
+                // exponential, and setDefNameProperty keeps a few dozen
+                // characters of the result. A bounded print : names shorter
+                // than the budget are unchanged.
+                // A function argument, or one inside the argument, is
+                // written by its own name (mBoxName).
+                s << "(" << mBoxName(arg, kApplyNamePrintBudget) << ")";
             }
             setDefNameProperty(f, s.str());
         }
@@ -1458,16 +1565,20 @@ static Tree listn(int n, Tree e)
 
 /**
  * A property to store the pattern matcher corresponding to a set of rules
- * in a specific environement
+ * in a specific environment.
+ *
+ * Keep this as a binary cache for the same reason as EvalProperty above: the
+ * same rules tree may be evaluated under several environments, and folding
+ * env into a freshly hashconsed property key piles entries onto rules.
  */
 static void setPMProperty(Tree t, Tree env, Tree pm)
 {
-    setProperty(t, tree(gGlobal->PMPROPERTYNODE, env), pm);
+    gGlobal->gPMMemo->set(t, env, pm);
 }
 
 static bool getPMProperty(Tree t, Tree env, Tree& pm)
 {
-    return getProperty(t, tree(gGlobal->PMPROPERTYNODE, env), pm);
+    return gGlobal->gPMMemo->get(t, env, pm);
 }
 
 /**
@@ -1484,7 +1595,9 @@ static Tree evalCase(Tree rules, Tree env)
     Tree pm;
     if (!getPMProperty(rules, env, pm)) {
         PM::Automaton* a = PM::make_pattern_matcher(evalRuleList(rules, env));
-        pm = boxPatternMatcher(a, 0, listn(len(rules), pushEnvBarrier(env)), rules, gGlobal->nil);
+        Tree bar = pushEnvBarrier(env);
+        Tree ln  = listn(len(rules), bar);
+        pm       = boxPatternMatcher(a, 0, ln, rules, gGlobal->nil);
         setPMProperty(rules, env, pm);
     }
     return pm;
@@ -1498,7 +1611,9 @@ static Tree evalRuleList(Tree rules, Tree env)
     if (isNil(rules)) {
         return gGlobal->nil;
     } else {
-        return cons(evalRule(hd(rules), env), evalRuleList(tl(rules), env));
+        Tree r    = evalRule(hd(rules), env);
+        Tree rest = evalRuleList(tl(rules), env);
+        return cons(r, rest);
     }
 }
 
@@ -1518,7 +1633,9 @@ static Tree evalPatternList(Tree patterns, Tree env)
     if (isNil(patterns)) {
         return gGlobal->nil;
     } else {
-        return cons(evalPattern(hd(patterns), env), evalPatternList(tl(patterns), env));
+        Tree pt   = evalPattern(hd(patterns), env);
+        Tree rest = evalPatternList(tl(patterns), env);
+        return cons(pt, rest);
     }
 }
 

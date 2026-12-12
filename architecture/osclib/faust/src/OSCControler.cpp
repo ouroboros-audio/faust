@@ -35,6 +35,7 @@
 #include "OSCSetup.h"
 #include "OSCFError.h"
 #include "OSCRegexp.h"
+#include "OSCStream.h"
 
 #ifdef WIN32
 # pragma warning (disable: 4800)
@@ -141,7 +142,7 @@ static void treatXmitFilterOption(int argc, char* argv[], const string& option)
 }
 
 //--------------------------------------------------------------------------
-OSCControler::OSCControler(int argc, char* argv[], GUI* ui, JSONUI* json, OSCIO* io, ErrorCallback errCallback, void* arg, bool init)
+OSCControler::OSCControler(int argc, char* argv[], GUI* ui, JSONUIBase* json, OSCIO* io, ErrorCallback errCallback, void* arg, bool init)
 	: fUDPPort(kUDPBasePort), fUDPOut(kUDPBasePort+1), fUPDErr(kUDPBasePort+2), fIO(io), fInit(init)
 {
 	checkHelp(argc, argv, kHelp);
@@ -172,6 +173,7 @@ OSCControler::~OSCControler()
 //--------------------------------------------------------------------------
 float OSCControler::version()			{ return kVersion; }
 const char* OSCControler::versionstr()	{ return kVersionStr; }
+std::recursive_mutex& OSCControler::globalMutex() { return OSCStream::globalMutex(); }
 
 //--------------------------------------------------------------------------
 static string quote(const char* str)

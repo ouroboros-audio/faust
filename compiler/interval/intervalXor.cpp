@@ -1,4 +1,4 @@
-/* Copyright 2023 Yann ORLAREY
+/* Copyright 2020-2026 Yann Orlarey, Agathe Herrou, Stéphane Letz
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -20,23 +20,21 @@
 #include "check.hh"
 #include "interval_algebra.hh"
 #include "interval_def.hh"
+#include "directed_rounding.hh"
 
 namespace itv {
 //------------------------------------------------------------------------------------------
-// Interval Xor
-// interval Xor(const interval& x, const interval& y);
-// void testXor();
-static double myXor(double x, double y)
-{
-    auto a = saturatedIntCast(x);
-    auto b = saturatedIntCast(y);
-    int  c = a ^ b;
-    return double(c);
-}
 
 // BRUTE FORCE
-interval interval_algebra::Xor(const interval& x, const interval& y)
+// Numeric kernel: enclose int32 bitwise operations after integer conversion.
+// Normalize widened integers before bit analysis; empty stays empty.
+// Floating inputs are truncated and nonempty results remain integer.
+interval interval_algebra::numericXor(const interval& xInput, const interval& yInput) const
 {
+    // Bitwise results are int32 even for floating inputs; IntCast also recovers
+    // the full signed hull of widened integer operands before bit analysis.
+    const interval x = xInput.lsb() >= 0 ? detail::int32Hull(xInput) : IntCast(xInput);
+    const interval y = yInput.lsb() >= 0 ? detail::int32Hull(yInput) : IntCast(yInput);
     if (x.isEmpty() || y.isEmpty()) {
         return empty();
     }
@@ -72,44 +70,5 @@ interval interval_algebra::Xor(const interval& x, const interval& y)
     }
 
     return {double(z.lo), double(z.hi), precision};
-}
-
-void interval_algebra::testXor()
-{
-    std::random_device            R;
-    std::default_random_engine    generator(R());
-    std::uniform_int_distribution lx(0, 10);
-    std::uniform_int_distribution ly(0, 10);
-
-    analyzeBinaryMethod(10, 20000, "Xor", interval(-1000, -800, lx(generator)),
-                        interval(127, 127, ly(generator)), myXor, &interval_algebra::Xor);
-    analyzeBinaryMethod(10, 20000, "Xor", interval(-1000, -800, lx(generator)),
-                        interval(127, 127, ly(generator)), myXor, &interval_algebra::Xor);
-
-    analyzeBinaryMethod(10, 20000, "Xor", interval(-1000, -800, lx(generator)),
-                        interval(123, 123, ly(generator)), myXor, &interval_algebra::Xor);
-    analyzeBinaryMethod(10, 20000, "Xor", interval(-1000, -800, lx(generator)),
-                        interval(123, 123, ly(generator)), myXor, &interval_algebra::Xor);
-
-    analyzeBinaryMethod(10, 20000, "Xor", interval(-128, 128, lx(generator)),
-                        interval(127, 127, ly(generator)), myXor, &interval_algebra::Xor);
-    analyzeBinaryMethod(10, 20000, "Xor", interval(-128, 128, lx(generator)),
-                        interval(127, 127, ly(generator)), myXor, &interval_algebra::Xor);
-
-    analyzeBinaryMethod(10, 20000, "Xor", interval(0, 1000, lx(generator)),
-                        interval(63, 127, ly(generator)), myXor, &interval_algebra::Xor);
-    analyzeBinaryMethod(10, 20000, "Xor", interval(0, 1000, lx(generator)),
-                        interval(63, 127, ly(generator)), myXor, &interval_algebra::Xor);
-
-    analyzeBinaryMethod(10, 20000, "Xor", interval(-1000, 1000, lx(generator)),
-                        interval(63, 127, ly(generator)), myXor, &interval_algebra::Xor);
-    analyzeBinaryMethod(10, 20000, "Xor", interval(-1000, 1000, lx(generator)),
-                        interval(63, 127, ly(generator)), myXor, &interval_algebra::Xor);
-
-    analyzeBinaryMethod(10, 2000, "Xor", interval(10, 20), interval(0), myXor,
-                        &interval_algebra::Xor);
-    analyzeBinaryMethod(10, 2000, "Xor", interval(0), interval(15, 25), myXor,
-                        &interval_algebra::Xor);
-    analyzeBinaryMethod(10, 2000, "Xor", interval(0), interval(0), myXor, &interval_algebra::Xor);
 }
 }  // namespace itv

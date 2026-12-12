@@ -1,4 +1,4 @@
-/* Copyright 2023 Yann ORLAREY
+/* Copyright 2020-2026 Yann Orlarey, Agathe Herrou, Stéphane Letz
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -20,20 +20,19 @@
 #include "check.hh"
 #include "interval_algebra.hh"
 #include "interval_def.hh"
+#include "directed_rounding.hh"
 
 namespace itv {
 //------------------------------------------------------------------------------------------
 // Interval Tan
 // interval Tan(const interval& x);
-// void testTan();
 
-static double tanPi(double x)
+// Numeric kernel: numeric tan image on its valid domain. In float/double,
+// the native kernel encloses endpoints and extrema; quad/fixed retain
+// their historical rule. LSB is an estimate; Validity is attached by the public transfer.
+interval interval_algebra::numericTanBounds(const interval& x) const
 {
-    return std::tan(x * M_PI);
-}
-
-interval interval_algebra::Tan(const interval& x)
-{
+    if (detail::usesNativeBounds()) return detail::doubleUnaryBounds(detail::UnaryOp::Tan, x);
     if (x.isEmpty()) {
         return empty();
     }
@@ -76,13 +75,5 @@ interval interval_algebra::Tan(const interval& x)
     double hi = std::max(a, b);
 
     return {lo, hi, precision};
-}
-
-void interval_algebra::testTan()
-{
-    // analyzeUnaryMethod(20, 20000, "tan", interval(-5, 5, -2), std::tan, &interval_algebra::Tan);
-    analyzeUnaryMethod(20, 20000, "tan", interval(-5, 5, -5), std::tan, &interval_algebra::Tan);
-    // analyzeUnaryMethod(20, 20000, "tan", interval(-5, 5, -10), std::tan, &interval_algebra::Tan);
-    // analyzeUnaryMethod(20, 20000, "tan", interval(-5, 5, -15), std::tan, &interval_algebra::Tan);
 }
 }  // namespace itv

@@ -31,7 +31,6 @@
 #include "mterm.hh"
 #include "normalize.hh"
 #include "signals.hh"
-#include "sigorderrules.hh"
 #include "sigprint.hh"
 #include "simplify.hh"
 #include "tlib.hh"
@@ -42,7 +41,9 @@
  */
 
 class aterm : public virtual Garbageable {
-    std::map<Tree, mterm> fSig2MTerms;  ///< mapping between signatures and corresponding mterms
+    // Canonical order : the normalized sum must emit its terms in an order derived
+    // from VALUES, never from node serials (construction history).
+    std::map<Tree, mterm, NormalFormTreeLess> fSig2MTerms;  ///< signatures to mterms
 
    public:
     aterm();        ///< create an empty aterm (equivalent to 0)
@@ -58,6 +59,14 @@ class aterm : public virtual Garbageable {
 
     std::ostream& print(std::ostream& dst) const;  ///< print a aterm m1 + m2 + m3 +...
     mterm         greatestDivisor() const;    ///< return the greatest divisor of any two mterms
+    void          expandCancellations();      ///< (f+4c)^2 - 16c^2 -> f^2 + 8fc
+    void          extractRemainders();        ///< k*S - k*floor(S) -> k*frac(S), same for cfrac
+    void          extractSelects();           ///< A*[c] + B*[not c] -> select2(c, B, A)
+    void          extractLerps();             ///< A + g*(B - A) -> mix(g, A, B)
+    void          extractMixSteps();          ///< mix(c, A, B) + k*c*(B - A) -> mix((1+k)*c, A, B)
+    void          extractMixes();             ///< k*(1-c)*A + k*c*B -> k*mix(c, A, B)
+    void          extractSymmetricMixes();    ///< k*x + k*y - k*x*y -> k*mix(x, y, 1)
+    void          extractTpts();              ///< g*(g+1)^-1 -> tpt(g) in every term
     aterm         factorize(const mterm& d);  ///< reorganize the aterm by factorizing d
 };
 
@@ -67,5 +76,6 @@ inline std::ostream& operator<<(std::ostream& s, const aterm& a)
 }
 
 Tree simplifyingAdd(Tree t1, Tree t2);
+
 
 #endif

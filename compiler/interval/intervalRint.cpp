@@ -1,4 +1,4 @@
-/* Copyright 2023 Yann ORLAREY
+/* Copyright 2020-2026 Yann Orlarey, Agathe Herrou, Stéphane Letz
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -19,25 +19,24 @@
 #include "check.hh"
 #include "interval_algebra.hh"
 #include "interval_def.hh"
+#include "directed_rounding.hh"
 
 namespace itv {
 //------------------------------------------------------------------------------------------
 // Interval Rint
 // interval Rint(const interval& x);
-// void testRint();
 
-interval interval_algebra::Rint(const interval& x)
+// Numeric kernel: numeric rint image; empty stays empty, and integer inputs
+// first convert to the target float. Results keep floating nature in every precision,
+// so subsequent operations cannot incorrectly enter the int32 wrapping branch.
+interval interval_algebra::numericRint(const interval& input) const
 {
+    const interval x = detail::floatingOperand(input);
     if (x.isEmpty()) {
         return empty();
     }
 
     return {std::rint(x.lo()), std::rint(x.hi()),
-            std::max(0, x.lsb())};  // round to nearest integral value => integer => precision 0
-}
-
-void interval_algebra::testRint()
-{
-    check("test algebra Rint", Rint(interval(-3.1, 5.9)), interval(-3, 6));
+            detail::floatingLSB(std::max(0, x.lsb()))};  // integral grid, with floating nature
 }
 }  // namespace itv

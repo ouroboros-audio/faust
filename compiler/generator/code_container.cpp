@@ -69,8 +69,10 @@ CodeContainer::CodeContainer()
       fNumOutputs(-1),
       fNumActives(0),
       fNumPassives(0),
+      fNumSoundfiles(0),
       fSubContainerType(kInt),
       fGeneratedSR(false),
+      fStoredSubSR(false),
       fExtGlobalDeclarationInstructions(IB::genBlockInst()),
       fGlobalDeclarationInstructions(IB::genBlockInst()),
       fDeclarationInstructions(IB::genBlockInst()),
@@ -157,7 +159,7 @@ bool CodeContainer::getLoopProperty(Tree sig, CodeLoop*& l)
     return fLoopProperty.get(sig, l);
 }
 
-void CodeContainer::listAllLoopProperties(Tree sig, set<CodeLoop*>& L, set<Tree>& visited)
+void CodeContainer::listAllLoopProperties(Tree sig, set<CodeLoop*>& L, set<Tree, treeorder>& visited)
 {
     if (visited.count(sig) == 0) {
         visited.insert(sig);
@@ -204,7 +206,7 @@ void CodeContainer::closeLoop(Tree sig)
 
     // fix the missing dependencies
     set<CodeLoop*> L;
-    set<Tree>      V;
+    set<Tree, treeorder>      V;
     listAllLoopProperties(sig, L, V);
     for (CodeLoop* l : L) {
         fCurLoop->fBackwardLoopDependencies.insert(l);
@@ -432,11 +434,24 @@ void CodeContainer::processFIR(void)
     // Type used in several methods using 'sample_rate' parameter
     gGlobal->setVarType("sample_rate", Typed::kInt32);
 
+    // -mem3: iControl/fControl and iZone/fZone are function parameters written
+    // directly in the backend prototypes, so no declaration gives them a type.
+    // Passes that type expressions (like integer wrapping in the C and C++
+    // backends) look them up.
+    if (gGlobal->gMemoryManager == 3) {
+        gGlobal->setVarType("iControl", Typed::kInt32_ptr);
+        gGlobal->setVarType("fControl", Typed::getPtrFromType(itfloat()));
+        gGlobal->setVarType("iZone", Typed::kInt32_ptr);
+        gGlobal->setVarType("fZone", Typed::getPtrFromType(itfloat()));
+    }
+
     // ==========================================================================================
     // FIR to FIR passes that are generic for all backends, depending of the compilation options
     // ==========================================================================================
 
     if (gGlobal->gInlineTable) {
+        storeSubContainersSR();
+
         // Rename 'sig' in 'dsp', remove 'dsp' allocation, inline subcontainers 'instanceInit' and
         // 'fill' function call
         fStaticInitInstructions = inlineSubcontainersFunCalls(fStaticInitInstructions);
@@ -573,7 +588,15 @@ void CodeContainer::mergeSubContainers()
 {
     BlockInst* sub_ui = new BlockInst();
 
+    storeSubContainersSR();
+
     for (const auto& it : fSubContainers) {
+        // A subcontainer that reads ma.SR declares its own 'fSampleRate': the main struct
+        // already has one, which the merged code reads, so the copy is dropped
+        it->fDeclarationInstructions->fCode.remove_if([](StatementInst* inst) {
+            DeclareVarInst* dec = dynamic_cast<DeclareVarInst*>(inst);
+            return dec && dec->fAddress->getName() == "fSampleRate";
+        });
         // Merge the subcontainer in the main one
         fExtGlobalDeclarationInstructions->merge(it->fExtGlobalDeclarationInstructions);
         fGlobalDeclarationInstructions->merge(it->fGlobalDeclarationInstructions);
@@ -625,8 +648,11 @@ void CodeContainer::createMemoryLayout()
         // Compute DSP struct arrays size
         StructInstVisitor struct_visitor;
 
-        // Add the global static tables
+        // Add the global static tables, declared with the classes of their generators
         fGlobalDeclarationInstructions->accept(&struct_visitor);
+        for (const auto& it : fSubContainers) {
+            it->fGlobalDeclarationInstructions->accept(&struct_visitor);
+        }
 
         // Compute R/W access for each subcontainer
         ForLoopInst* loop = fCurLoop->generateScalarLoop("count");
@@ -779,6 +805,20 @@ BlockInst* CodeContainer::flattenFIR(void)
     return global_block;
 }
 
+void CodeContainer::storeSubContainersSR()
+{
+    // The inlined fill may read 'fSampleRate' (ma.SR in an rdtable) in the static init, which
+    // runs before instanceConstants: as a separate subcontainer does, its instanceInit first
+    // stores the sample rate, in the main struct once 'sig' is renamed in 'dsp'
+    for (const auto& it : fSubContainers) {
+        if (it->fGeneratedSR && !it->fStoredSubSR) {
+            it->pushPreInitMethod(
+                IB::genStoreStructVar("fSampleRate", IB::genLoadFunArgsVar("sample_rate")));
+            it->fStoredSubSR = true;
+        }
+    }
+}
+
 BlockInst* CodeContainer::inlineSubcontainersFunCalls(BlockInst* block)
 {
     // Rename 'sig' in 'dsp' and remove 'dsp' allocation
@@ -801,6 +841,55 @@ BlockInst* CodeContainer::inlineSubcontainersFunCalls(BlockInst* block)
     LoopVariableRenamer loop_renamer;
     block = loop_renamer.getCode(block);
     return block;
+}
+
+void CodeContainer::extractFaustPowerFuns()
+{
+    // PowPrim declares them (kLocal, named after getFaustPowerName()) in the container that
+    // compiles the power; the subcontainers' ones are here too once mergeSubContainers has run
+    std::list<StatementInst*>& code = fGlobalDeclarationInstructions->fCode;
+    for (auto it = code.begin(); it != code.end();) {
+        DeclareFunInst* fun = dynamic_cast<DeclareFunInst*>(*it);
+        if (fun && (fun->fType->fAttribute & FunTyped::kLocal) &&
+            fun->fName.find("_faustpower") != std::string::npos) {
+            fFaustPowerFuns[fun->fName] = fun;
+            it                          = code.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+BlockInst* CodeContainer::inlineFaustPowerFunCalls(BlockInst* block)
+{
+    // Whether a block still calls one of the 'faustpower' functions
+    struct FaustPowerCallFinder : public DispatchVisitor {
+        const std::map<std::string, DeclareFunInst*>& fFuns;
+        bool                                          fFound = false;
+
+        FaustPowerCallFinder(const std::map<std::string, DeclareFunInst*>& funs) : fFuns(funs) {}
+
+        virtual void visit(FunCallInst* inst)
+        {
+            fFound = fFound || (fFuns.find(inst->fName) != fFuns.end());
+            DispatchVisitor::visit(inst);
+        }
+    };
+
+    // A call whose argument is not a simple value gets a stack variable (see FunctionInliner):
+    // to be done before the variables are moved in front of the function. The arguments of an
+    // inlined call are copied as they are, so a power nested in the argument of a power of the
+    // same function, faustpower2(1 - faustpower2(x)), is only inlined by the next pass
+    while (true) {
+        FaustPowerCallFinder finder(fFaustPowerFuns);
+        block->accept(&finder);
+        if (!finder.fFound) {
+            return block;
+        }
+        for (const auto& it : fFaustPowerFuns) {
+            block = FunctionCallInliner(it.second).getCode(block);
+        }
+    }
 }
 
 void CodeContainer::printMacros(ostream& fout, int n)
@@ -832,6 +921,8 @@ void CodeContainer::printMacros(ostream& fout, int n)
             fout << "#define FAUST_ACTIVES " << fNumActives;
             tab(n + 1, fout);
             fout << "#define FAUST_PASSIVES " << fNumPassives;
+            tab(n + 1, fout);
+            fout << "#define FAUST_SOUNDFILES " << fNumSoundfiles;
             tab(n, fout);
             printlines(n + 1, fUIMacro, fout);
             tab(n, fout);
@@ -1031,6 +1122,9 @@ DeclareFunInst* CodeContainer::generateFillFun(const string& name, const string&
     args.push_back(IB::genNamedTyped("count", Typed::kInt32));
     if (fSubContainerType == kInt) {
         args.push_back(IB::genNamedTyped(fTableName, Typed::kInt32_ptr));
+    } else if (fTableElemType) {
+        // Pointer to the table's own element type (ArrayTyped of size 0).
+        args.push_back(IB::genNamedTyped(fTableName, IB::genArrayTyped(fTableElemType, 0)));
     } else {
         args.push_back(IB::genNamedTyped(fTableName, itfloatptr()));
     }
@@ -1038,7 +1132,7 @@ DeclareFunInst* CodeContainer::generateFillFun(const string& name, const string&
     BlockInst* block = IB::genBlockInst();
     block->pushBackInst(fComputeBlockInstructions);
     // Hack for Julia
-    if (gGlobal->gOutputLang == "julia" || gGlobal->gOutputLang == "jax") {
+    if (gGlobal->gOutputLang == "julia" || gGlobal->isPythonBackend()) {
         block->pushBackInst(fCurLoop->generateSimpleScalarLoop("count"));
     } else {
         block->pushBackInst(fCurLoop->generateScalarLoop("count"));

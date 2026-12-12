@@ -22,6 +22,7 @@
 #ifndef _CODE_CONTAINER_H
 #define _CODE_CONTAINER_H
 
+#include <map>
 #include <string>
 
 #include "Text.hh"
@@ -38,7 +39,7 @@
 #include "struct_manager.hh"
 #include "tlib.hh"
 
-#ifdef WIN32
+#ifdef _WIN32
 #pragma warning(disable : 4250)
 #endif
 
@@ -67,15 +68,19 @@ class CodeContainer : public virtual Garbageable {
     std::list<CodeContainer*> fSubContainers;
     CodeContainer* fParentContainer;  ///< Container in which this Container is embedded, null if
                                       ///< toplevel Container
+    std::map<Tree, std::string> fConstantTables;  ///< rdtable -> table name, kept by the top
+                                                  ///< container (LES-TABLES-DU-PROGRAMME)
 
     int fNumInputs;
     int fNumOutputs;
 
-    int fNumActives;   ///< number of active controls in the UI (sliders, buttons, etc.)
-    int fNumPassives;  ///< number of passive widgets in the UI (bargraphs, etc.)
+    int fNumActives;     ///< number of active controls in the UI (sliders, buttons, etc.)
+    int fNumPassives;    ///< number of passive widgets in the UI (bargraphs, etc.)
+    int fNumSoundfiles;  ///< number of soundfiles in the UI (also counted in fNumActives)
 
     int  fSubContainerType;
     bool fGeneratedSR;
+    bool fStoredSubSR;  ///< storeSubContainersSR has added the store to this subcontainer
 
     MemoryLayoutType fMemoryLayout;
     std::string      fKlassName;
@@ -83,6 +88,10 @@ class CodeContainer : public virtual Garbageable {
     // Declaration part
     BlockInst* fExtGlobalDeclarationInstructions;
     BlockInst* fGlobalDeclarationInstructions;
+
+    // 'faustpower' functions taken out of fGlobalDeclarationInstructions, to be inlined
+    // (see extractFaustPowerFuns)
+    std::map<std::string, DeclareFunInst*> fFaustPowerFuns;
 
     // For DSP Struct
     BlockInst* fDeclarationInstructions;
@@ -176,7 +185,7 @@ class CodeContainer : public virtual Garbageable {
     void printHeader(std::ostream& dst)
     {
         // defines the metadata we want to print as comments at the begin of in the file
-        std::set<Tree> selectedKeys;
+        std::set<Tree, treeorder> selectedKeys;
         selectedKeys.insert(tree("name"));
         selectedKeys.insert(tree("author"));
         selectedKeys.insert(tree("copyright"));
@@ -212,7 +221,16 @@ class CodeContainer : public virtual Garbageable {
             IB::genStoreStructVar("fSampleRate", IB::genLoadFunArgsVar("sample_rate")));
     }
 
+    // A subcontainer merged in the main class (-it, or a backend that always merges) has no
+    // generateSR: its inlined instanceInit is given the store of the sample rate here
+    virtual void storeSubContainersSR();
+
     BlockInst* inlineSubcontainersFunCalls(BlockInst* block);
+
+    // For the backends that cannot declare the functions in which PowPrim expands an integer
+    // power: take them out of the global declarations, then inline their calls in each block
+    void       extractFaustPowerFuns();
+    BlockInst* inlineFaustPowerFunCalls(BlockInst* block);
 
     Names genMethod(const std::string& obj, bool ismethod)
     {
@@ -272,6 +290,16 @@ class CodeContainer : public virtual Garbageable {
 
     void addSubContainer(CodeContainer* container) { fSubContainers.push_back(container); }
 
+    // The constant tables of the program, whatever the generator that reads them
+    bool getConstantTable(Tree tbl, std::string& vname)
+    {
+        auto it = fConstantTables.find(tbl);
+        if (it == fConstantTables.end()) return false;
+        vname = it->second;
+        return true;
+    }
+    void setConstantTable(Tree tbl, const std::string& vname) { fConstantTables[tbl] = vname; }
+
     void addIncludeFile(const std::string& str) { fIncludeFileSet.insert(str); }
     void addLibrary(const std::string& str) { fLibrarySet.insert(str); }
 
@@ -282,7 +310,7 @@ class CodeContainer : public virtual Garbageable {
     bool getLoopProperty(Tree sig, CodeLoop*& l);  ///< Returns the loop used to compute a signal
     void listAllLoopProperties(
         Tree            sig, std::set<CodeLoop*>&,
-        std::set<Tree>& visited);  ///< Returns all the loop used to compute a signal
+        std::set<Tree, treeorder>& visited);  ///< Returns all the loop used to compute a signal
 
     void printGraphDotFormat(std::ostream& fout);
 
@@ -383,7 +411,7 @@ class CodeContainer : public virtual Garbageable {
                 std::string res2 = unquote(str2.str());
                 json->declare(res1.c_str(), res2.c_str());
             } else {
-                for (std::set<Tree>::iterator j = i.second.begin(); j != i.second.end(); j++) {
+                for (std::set<Tree, treeorder>::iterator j = i.second.begin(); j != i.second.end(); j++) {
                     if (j == i.second.begin()) {
                         std::stringstream str1, str2;
                         str1 << *(i.first);
@@ -760,6 +788,14 @@ class CodeContainer : public virtual Garbageable {
     size_t getSubContainers() { return fSubContainers.size(); }
 
     const std::string getTableName() { return fTableName; }
+
+    // In fixed-point mode a table's element type comes from the interval
+    // inferred for its content signal, so it differs per table. The fill
+    // function has to take a pointer to THAT type; without this it takes a
+    // pointer to the generic fixpoint_t and the generated code does not
+    // compile. Null in float mode, where the generic type is correct.
+    BasicTyped* fTableElemType{nullptr};
+    void        setTableElemType(BasicTyped* type) { fTableElemType = type; }
     const std::string getClassName() { return fKlassName; }
     const std::string getFaustPowerName() { return fKlassName + "_faustpower"; }
 
@@ -771,6 +807,7 @@ class CodeContainer : public virtual Garbageable {
 
     void incUIActiveCount() { fNumActives++; }
     void incUIPassiveCount() { fNumPassives++; }
+    void incUISoundfileCount() { fNumSoundfiles++; }
 
     virtual CodeContainer* createScalarContainer(const std::string& name,
                                                  int                sub_container_type) = 0;

@@ -29,8 +29,8 @@
 #include "exception.hh"
 #include "garbageable.hh"
 #include "normalize.hh"
+#include "global.hh"
 #include "signals.hh"
-#include "sigorderrules.hh"
 #include "sigprint.hh"
 #include "simplify.hh"
 #include "tlib.hh"
@@ -40,9 +40,21 @@
  * k*x^n*y^m*... and its arithmetic.
  */
 
+/**
+ * The normal-form term order : the SERIAL order (treeorder), i.e. the creation
+ * order of the nodes -- the same on every build, the constructors being sequenced.
+ * Orthogonal to -eta : if the eta loop never converges the iteration budget stops it.
+ */
+struct NormalFormTreeLess {
+    bool operator()(Tree a, Tree b) const { return treeorder()(a, b); }
+};
+
 class mterm : public virtual Garbageable {
     Tree                fCoef;     ///< constant part of the term (usually 1 or -1)
-    std::map<Tree, int> fFactors;  ///< non constant terms and their power
+    double              fLo = 0.0;  ///< the error of a real fCoef : the coefficient is fCoef + fLo
+    // Canonical order : the normalized product must emit its factors in an order
+    // derived from VALUES, never from node serials (construction history).
+    std::map<Tree, int, NormalFormTreeLess> fFactors;  ///< non constant terms and their power
 
    public:
     mterm();                ///< create a 0 mterm
@@ -54,6 +66,15 @@ class mterm : public virtual Garbageable {
     void cleanup();           ///< remove used factors
     bool isNotZero() const;   ///< true if mterm doesn't represent number 0
     bool isNegative() const;  ///< true if mterm has a negative coefficient
+    bool isScaledFactor(Tree& coef,
+                        Tree& factor) const;  ///< true for coef*factor, one factor of power 1
+    Tree coefficient() const { return fCoef; }  ///< the constant part of the term
+    std::vector<Tree> unitFactors() const;       ///< the factors of power 1
+    bool tptFactors(Tree& g, Tree& d) const;     ///< g and d = g + 1, d of negative power
+    bool tapOf(Tree& source, int& delay, mterm& coef) const;  ///< c * x@k, a tap of a FIR
+    mterm withoutFactorsOf(const mterm& q) const;  ///< this without the factors present in q
+    mterm symbols() const;  ///< the factors of this, coefficient 1 : no arithmetic on the coefficient
+    const std::map<Tree, int, NormalFormTreeLess>& factors() const { return fFactors; }  ///< factors and powers
 
     const mterm& operator=(const mterm& m);  ///< replace the content with a copy of m
 
@@ -71,11 +92,13 @@ class mterm : public virtual Garbageable {
     std::ostream& print(std::ostream& dst) const;   ///< print a mterm k*x1**n1*x2**n2...
 
     int  complexity() const;  ///< return an evaluation of the complexity
+    Tree writtenCoef() const;  ///< the coefficient as written into the program, rounded once
     Tree normalizedTree(bool sign = false,
                         bool neg  = false) const;  ///< return the normalized tree of the mterm
     Tree signatureTree() const;                   ///< return a signature (a normalized tree)
 
     bool         hasDivisor(const mterm& n) const;  ///< return true if this can be divided by n
+    bool         hasDivisorUpToReciprocals(const mterm& n) const;  ///< divisible by the factors of n with a positive power
     friend mterm gcd(const mterm& m1, const mterm& m2);  /// greatest common divisor of two mterms
 };
 

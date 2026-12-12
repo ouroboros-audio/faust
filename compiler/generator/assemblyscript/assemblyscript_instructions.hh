@@ -90,6 +90,14 @@ class AssemblyScriptInstVisitor : public TextInstVisitor {
    public:
     using TextInstVisitor::visit;
 
+    // AssemblyScript has no INFINITY or NAN: its own constants
+    virtual NonFiniteNames nonFiniteNames(bool single) const
+    {
+        return single
+                   ? NonFiniteNames{"f32.POSITIVE_INFINITY", "f32.NEGATIVE_INFINITY", "f32.NaN"}
+                   : NonFiniteNames{"f64.POSITIVE_INFINITY", "f64.NEGATIVE_INFINITY", "f64.NaN"};
+    }
+
     AssemblyScriptInstVisitor(std::ostream* out, const std::string& struct_name, int tab = 0)
         : TextInstVisitor(out, ".", new AssemblyScriptStringTypeManager(xfloat(), "", struct_name),
                           tab),
@@ -115,13 +123,22 @@ class AssemblyScriptInstVisitor : public TextInstVisitor {
             gMathLibTable["max_f"]      = "max<f32>";
             gMathLibTable["min_f"]      = "min<f32>";
             gMathLibTable["powf"]       = "Mathf.pow";
-            gMathLibTable["roundf"]     = "Mathf.round";
+            gMathLibTable["roundf"]     = "faust_roundf";
             gMathLibTable["sinf"]       = "Mathf.sin";
             gMathLibTable["sqrtf"]      = "Mathf.sqrt";
             gMathLibTable["tanf"]       = "Mathf.tan";
+            gMathLibTable["acoshf"]     = "Mathf.acosh";
+            gMathLibTable["asinhf"]     = "Mathf.asinh";
+            gMathLibTable["atanhf"]     = "Mathf.atanh";
+            gMathLibTable["coshf"]      = "Mathf.cosh";
+            gMathLibTable["sinhf"]      = "Mathf.sinh";
+            gMathLibTable["tanhf"]      = "Mathf.tanh";
+            gMathLibTable["isnanf"]     = "isNaN";
+            gMathLibTable["isinff"]     = "isinff";
+            gMathLibTable["copysignf"]  = "copysign";
             gMathLibTable["fmodf"]      = "%";
-            gMathLibTable["remainderf"] = "Mathf.rem";
-            gMathLibTable["rintf"]      = "Mathf.round";
+            gMathLibTable["remainderf"] = "NativeMathf.rem";
+            gMathLibTable["rintf"]      = "nearest<f32>";
             gMathLibTable["fabs"]       = "Math.abs";
             gMathLibTable["acos"]       = "Math.acos";
             gMathLibTable["asin"]       = "Math.asin";
@@ -136,13 +153,22 @@ class AssemblyScriptInstVisitor : public TextInstVisitor {
             gMathLibTable["max_"]       = "max<f64>";
             gMathLibTable["min_"]       = "min<f64>";
             gMathLibTable["pow"]        = "Math.pow";
-            gMathLibTable["round"]      = "Math.round";
+            gMathLibTable["round"]      = "faust_round";
             gMathLibTable["sin"]        = "Math.sin";
             gMathLibTable["sqrt"]       = "Math.sqrt";
             gMathLibTable["tan"]        = "Math.tan";
+            gMathLibTable["acosh"]      = "Math.acosh";
+            gMathLibTable["asinh"]      = "Math.asinh";
+            gMathLibTable["atanh"]      = "Math.atanh";
+            gMathLibTable["cosh"]       = "Math.cosh";
+            gMathLibTable["sinh"]       = "Math.sinh";
+            gMathLibTable["tanh"]       = "Math.tanh";
+            gMathLibTable["isnan"]      = "isNaN";
+            gMathLibTable["isinf"]      = "isinf";
+            gMathLibTable["copysign"]   = "copysign";
             gMathLibTable["fmod"]       = "%";
-            gMathLibTable["remainder"]  = "Math.rem";
-            gMathLibTable["rint"]       = "Math.round";
+            gMathLibTable["remainder"]  = "NativeMath.rem";
+            gMathLibTable["rint"]       = "nearest<f64>";
         }
     }
 
@@ -196,7 +222,7 @@ class AssemblyScriptInstVisitor : public TextInstVisitor {
     virtual void visit(FloatNumInst* inst)
     {
         *fOut << "<f32>(";
-        *fOut << checkFloat(inst->fNum);
+        *fOut << floatLiteral(inst->fNum);
         *fOut << ")";
     }
 
@@ -204,7 +230,7 @@ class AssemblyScriptInstVisitor : public TextInstVisitor {
     {
         char sep = '[';
         for (size_t i = 0; i < inst->fNumTable.size(); i++) {
-            *fOut << sep << "<f32>(" << checkFloat(inst->fNumTable[i]) << ")";
+            *fOut << sep << "<f32>(" << floatLiteral(inst->fNumTable[i]) << ")";
             sep = ',';
         }
         *fOut << ']';
@@ -213,7 +239,7 @@ class AssemblyScriptInstVisitor : public TextInstVisitor {
     virtual void visit(DoubleNumInst* inst)
     {
         *fOut << "<f64>(";
-        *fOut << checkDouble(inst->fNum);
+        *fOut << doubleLiteral(inst->fNum);
         *fOut << ")";
     }
 
@@ -221,7 +247,7 @@ class AssemblyScriptInstVisitor : public TextInstVisitor {
     {
         char sep = '[';
         for (size_t i = 0; i < inst->fNumTable.size(); i++) {
-            *fOut << sep << "<f64>(" << checkDouble(inst->fNumTable[i]) << ")";
+            *fOut << sep << "<f64>(" << doubleLiteral(inst->fNumTable[i]) << ")";
             sep = ',';
         }
         *fOut << ']';
@@ -233,7 +259,7 @@ class AssemblyScriptInstVisitor : public TextInstVisitor {
     {
         char sep = '[';
         for (size_t i = 0; i < inst->fNumTable.size(); i++) {
-            *fOut << sep << checkFloat(inst->fNumTable[i]);
+            *fOut << sep << floatLiteral(inst->fNumTable[i]);
             sep = ',';
         }
         *fOut << ']';
@@ -386,9 +412,11 @@ class AssemblyScriptInstVisitor : public TextInstVisitor {
         *fOut << ")";
     }
 
+    // Only -ftz 2 creates bitcasts: float to i32, or double to i64. The bits are
+    // reinterpreted, not converted: <i32>(x) would truncate the value.
     virtual void visit(BitcastInst* inst)
     {
-        *fOut << "<" << fTypeManager->generateType(inst->fType) << ">(";
+        *fOut << "reinterpret<" << fTypeManager->generateType(inst->fType) << ">(";
         inst->fInst->accept(this);
         *fOut << ")";
     }

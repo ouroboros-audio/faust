@@ -1,4 +1,4 @@
-/* Copyright 2023 Yann ORLAREY
+/* Copyright 2020-2026 Yann Orlarey, Agathe Herrou, Stéphane Letz
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -20,20 +20,19 @@
 #include "check.hh"
 #include "interval_algebra.hh"
 #include "interval_def.hh"
+#include "directed_rounding.hh"
 
 namespace itv {
 //------------------------------------------------------------------------------------------
 // Interval Sin
 // interval Sin(const interval& x);
-// void testSin();
 
-static double sinPi(double x)
+// Numeric kernel: numeric sin image on its valid domain. In float/double,
+// the native kernel encloses endpoints and extrema; quad/fixed retain
+// their historical rule. LSB is an estimate; Validity is attached by the public transfer.
+interval interval_algebra::numericSinBounds(const interval& x) const
 {
-    return std::sin(x * M_PI);
-}
-
-interval interval_algebra::Sin(const interval& x)
-{
+    if (detail::usesNativeBounds()) return detail::doubleUnaryBounds(detail::UnaryOp::Sin, x);
     if (x.isEmpty()) {
         return empty();
     }
@@ -90,30 +89,14 @@ interval interval_algebra::Sin(const interval& x)
     precision = exactPrecisionUnary(std::sin, v, std::pow(2, x.lsb()));
     if ((precision == INT_MIN) || taylor_lsb) {
         if (v != 0.5 * M_PI) {
-            precision = x.lsb() + (int)std::floor(std::log2(std::abs(std::cos(
-                                      v))));  // (int)floor(log2(M_PI*cos(M_PI*v))) + x.lsb();
+            // log2 of a zero derivative is -inf : no estimate, the lsb of x
+            const double e = std::floor(std::log2(std::abs(std::cos(v))));
+            precision      = std::isfinite(e) ? x.lsb() + int(std::max(e, -1074.0)) : x.lsb();
         } else {
             precision = 2 * x.lsb() - 1;  // - (int)floor(2*log2(M_PI));
         }
     }
 
     return {lo, hi, precision};
-}
-
-void interval_algebra::testSin()
-{
-    // analyzeUnaryMethod(5, 20000, "sin", interval(-1, 1, -3), std::sin, &interval_algebra::Sin);
-    analyzeUnaryMethod(10, 40000, "sin", interval(0, 2 * M_PI, -3), std::sin,
-                       &interval_algebra::Sin);
-    analyzeUnaryMethod(10, 40000, "sin", interval(0, 2 * M_PI, -5), std::sin,
-                       &interval_algebra::Sin);
-    analyzeUnaryMethod(10, 40000, "sin", interval(0, 2 * M_PI, -10), std::sin,
-                       &interval_algebra::Sin);
-    analyzeUnaryMethod(10, 40000, "sin", interval(0, 2 * M_PI, -15), std::sin,
-                       &interval_algebra::Sin);
-    analyzeUnaryMethod(10, 40000, "sin", interval(0, 2 * M_PI, -20), std::sin,
-                       &interval_algebra::Sin);
-    analyzeUnaryMethod(10, 40000, "sin", interval(0, 2 * M_PI, -24), std::sin,
-                       &interval_algebra::Sin);
 }
 }  // namespace itv

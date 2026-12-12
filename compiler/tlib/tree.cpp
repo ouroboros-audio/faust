@@ -27,9 +27,12 @@
 Trees are made of a Node associated with a list of branches : (Node x [CTree]).
 Up to 4 branches are allowed in this implementation. A hash table is used to
 maximize the sharing of trees during construction : trees at different
-addresses always have a different content. Reference counting is used for
-garbage collection, and smart pointers P<CTree> should be used for permanent
-storage of trees.
+addresses always have a different content. Memory follows the SESSION model
+(garbageable.hh) : trees are allocated freely during a session and all freed
+at once by tlib::cleanup(). There is NO reference counting -- a raw Tree
+pointer is valid for the whole session, nothing else is needed for storage.
+(P<CTree> from smartpointer.hh is a null-checking wrapper kept for legacy
+consumers ; the library itself does not use it.)
 
  API:
  ----
@@ -79,9 +82,9 @@ storage of trees.
 #include <string.h>
 #include <cstdlib>
 #include <fstream>
+#include <sstream>
 
-#include "exception.hh"
-#include "global.hh"
+#include "tlib-error.hh"
 #include "tree.hh"
 
 using namespace std;
@@ -90,32 +93,127 @@ using namespace std;
 #pragma warning(disable : 4800)
 #endif
 
-#define ERROR(s, t)                        \
-    {                                      \
-        stringstream error;                \
-        error << s << *t << endl;          \
-        throw faustexception(error.str()); \
+#define ERROR(s, t)               \
+    {                             \
+        stringstream error;       \
+        error << s << *t << endl; \
+        tlib::error(error.str()); \
     }
 
-Tree         CTree::gHashTable[kHashTableSize];
-bool         CTree::gDetails       = false;
-unsigned int CTree::gVisitTime     = 0;
-size_t       CTree::gSerialCounter = 0;
+Tree*        CTree::gHashTable       = nullptr;
+size_t       CTree::gHashTableSize   = 0;
+size_t       CTree::gHashTableCount  = 0;
+double       CTree::gHashLoadFactor  = 0.7;
+bool         CTree::gDetails        = false;
+unsigned int CTree::gVisitTime      = 0;
+size_t       CTree::gSerialCounter  = 0;
+size_t       CTree::gSession        = 0;
+
+
+// Smallest prime >= n (trial division; only called on the rare rehash path)
+static size_t nextPrimeAtLeast(size_t n)
+{
+    if (n <= 2) return 2;
+    size_t candidate = (n % 2 == 0) ? n + 1 : n;
+    for (;;) {
+        bool   isPrime = true;
+        size_t d       = 3;
+        while (d * d <= candidate) {
+            if (candidate % d == 0) {
+                isPrime = false;
+                break;
+            }
+            d += 2;
+        }
+        if (isPrime) return candidate;
+        candidate += 2;
+    }
+}
+
+// Lazily allocates the table on first use : unlike the previous fixed-size C array (whose static
+// storage duration guaranteed a valid zero-initialized table before any code ran), a
+// dynamically-allocated table needs an explicit first allocation. This makes CTree::make() safe
+// to call even if something creates a Tree before CTree::init() has run (e.g. from another
+// translation unit's static initializer, whose relative order versus init() is unspecified).
+// Cheap after the first call (one non-null pointer check), so it's fine to call unconditionally
+// on every make(), including lookups that turn out to be cache hits.
+void CTree::ensureHashTableAllocated()
+{
+    if (gHashTable != nullptr) return;
+    gHashTableSize = kInitialHashTableSize;
+    gHashTable     = new Tree[gHashTableSize];
+    memset(gHashTable, 0, sizeof(Tree) * gHashTableSize);
+}
+
+// Rehash into a larger table once the load factor (average chain length) would exceed 0.7.
+// Existing CTree instances keep their address : only their fNext chaining is rewired, so every
+// Tree pointer already held elsewhere in the compiler remains valid across the resize.
+//
+// Only called right before an insert (see CTree::make), not on every lookup : whether the table
+// needs to grow can only change when an entry is actually added, so cache-hit calls to make() --
+// the majority, in a compiler that constantly re-references already-built subexpressions -- have
+// no reason to pay for this check at all.
+//
+// Triggers below load factor 1.0 : a growing file otherwise spends much of its compilation with
+// the table between 0.5 and 1.0 full, i.e. real average chain length approaching 1 on every
+// lookup (hit or miss), not just on insert -- the fixed 400009-bucket table this replaced kept
+// load factor near 0 for all but the largest files, so this is a real cost the old table never
+// had. 0.7 (the default) was chosen empirically on the Faust compiler examples corpus :
+// lower wins more on time but costs real aggregate memory (table memory is cheap per bucket,
+// but doubling how many buckets sit unused adds up across a large CTree population) ; 0.7
+// keeps nearly all of the time win at roughly neutral memory. Exposed as setHashLoadFactor
+// purely to let that trade-off be explored ; it never changes the trees created.
+void CTree::growHashTableIfNeeded()
+{
+    if (double(gHashTableCount) < double(gHashTableSize) * gHashLoadFactor) return;
+
+    size_t newSize  = nextPrimeAtLeast(gHashTableSize * 2);
+    Tree*  newTable = new Tree[newSize];
+    memset(newTable, 0, sizeof(Tree) * newSize);
+
+    for (size_t i = 0; i < gHashTableSize; i++) {
+        Tree t = gHashTable[i];
+        while (t) {
+            Tree   next = t->fNext;
+            size_t j    = t->fHashKey % newSize;
+            t->fNext    = newTable[j];
+            newTable[j] = t;
+            t           = next;
+        }
+    }
+
+    delete[] gHashTable;
+    gHashTable     = newTable;
+    gHashTableSize = newSize;
+}
 
 // Constructor : add the tree to the hash table
 CTree::CTree(size_t hk, const Node& n, const tvec& br)
+    : CTree(hk, n, int(br.size()), br.empty() ? nullptr : br.data())
+{
+}
+
+// Constructor : add the tree to the hash table
+CTree::CTree(size_t hk, const Node& n, int ar, const Tree br[])
     : fNode(n),
       fType(0),
+      fProperties(nullptr),
       fHashKey(hk),
       fSerial(++gSerialCounter),
-      fAperture(calcTreeAperture(n, br)),
+      fAperture(calcTreeAperture(n, ar, br)),
+      fContains(calcTreeContains(n, ar, br)),
       fVisitTime(0),
-      fBranch(br)
+      fBranch()
 {
-    // link in the hash table
-    int j         = hk % kHashTableSize;
+    if (ar > 0) {
+        fBranch.assign(br, br + ar);
+    }
+
+    // link in the hash table (CTree::make already called growHashTableIfNeeded)
+    size_t j      = hk % gHashTableSize;
     fNext         = gHashTable[j];
     gHashTable[j] = this;
+    gHashTableCount++;
 }
 
 // Destructor
@@ -126,6 +224,7 @@ CTree::~CTree()
      since all pointers are either managed using the Garbageable model
      or with CDTree "successive pointers" allocation model.
      */
+    delete fProperties;
 }
 
 // equivalence
@@ -134,28 +233,48 @@ bool CTree::equiv(const Node& n, const tvec& br) const
     return (fNode == n) && (fBranch == br);
 }
 
+// Branches are compared BY POINTER, not structurally. That is sound only because
+// every child was itself obtained from make() and so already satisfies the
+// unique-representative property : the invariant is maintained inductively from the
+// leaves up. Comparing structurally here would make construction quadratic.
+bool CTree::equiv(const Node& n, int ar, const Tree br[]) const
+{
+    if (fNode != n || fBranch.size() != size_t(ar)) {
+        return false;
+    }
+    for (int i = 0; i < ar; ++i) {
+        if (fBranch[i] != br[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 size_t CTree::calcTreeHash(const Node& n, const tvec& br)
 {
+    return calcTreeHash(n, int(br.size()), br.empty() ? nullptr : br.data());
+}
+
+size_t CTree::calcTreeHash(const Node& n, int ar, const Tree br[])
+{
     size_t hk = std::hash<void*>()(n.getPointer());
-    for (const auto& ptr : br) {
+    for (int i = 0; i < ar; ++i) {
         // Taken from by boost::hash_combine
-        hk = hk ^ (ptr->fHashKey + 0x9e3779b9 + (hk << 6) + (hk >> 2));
+        Tree ptr = br[i];
+        hk       = hk ^ (ptr->fHashKey + 0x9e3779b9 + (hk << 6) + (hk >> 2));
     }
     return hk;
 }
 
-Tree CTree::make(const Node& n, int ar, Tree tbl[])
+Tree CTree::make(const Node& n, int ar, const Tree tbl[])
 {
-    vector<Tree> br(tbl, tbl + ar);
-    return CTree::make(n, br);
-}
+    ensureHashTableAllocated();
 
-Tree CTree::make(const Node& n, const tvec& br)
-{
-    size_t hk = calcTreeHash(n, br);
-    Tree   t  = gHashTable[hk % kHashTableSize];
+    size_t hk       = calcTreeHash(n, ar, tbl);
+    Tree   t        = gHashTable[hk % gHashTableSize];
+    bool   collided = (t != nullptr);  // bucket already occupied, known for free from the lookup
 
-    while (t && !t->equiv(n, br)) {
+    while (t && !t->equiv(n, ar, tbl)) {
         t = t->fNext;
     }
 
@@ -164,8 +283,30 @@ Tree CTree::make(const Node& n, const tvec& br)
         return t;
     } else {
         statsTreeCreated();
-        return new CTree(hk, n, br);
+        // Only even consider growing when this insert lands on an already-occupied bucket ; most
+        // inserts don't (see TLIB.md), so this skips the load-factor check entirely for them.
+        if (collided) {
+            growHashTableIfNeeded();
+        }
+        return new CTree(hk, n, ar, tbl);
     }
+}
+
+Tree CTree::find(const Node& n, int ar, const Tree br[])
+{
+    if (gHashTable == nullptr) {
+        return nullptr;
+    }
+    Tree t = gHashTable[calcTreeHash(n, ar, br) % gHashTableSize];
+    while (t && !t->equiv(n, ar, br)) {
+        t = t->fNext;
+    }
+    return t;
+}
+
+Tree CTree::make(const Node& n, const tvec& br)
+{
+    return CTree::make(n, int(br.size()), br.empty() ? nullptr : br.data());
 }
 
 ostream& CTree::print(ostream& fout) const
@@ -192,10 +333,10 @@ ostream& CTree::print(ostream& fout) const
 void CTree::control()
 {
     printf("\ngHashTable Content :\n\n");
-    for (int i = 0; i < kHashTableSize; i++) {
+    for (size_t i = 0; i < gHashTableSize; i++) {
         Tree t = gHashTable[i];
         if (t) {
-            printf("%4d = ", i);
+            printf("%4zu = ", i);
             while (t) {
                 /*t->print();*/
                 printf(" => ");
@@ -209,14 +350,19 @@ void CTree::control()
 
 void CTree::init()
 {
-    gSerialCounter = 0;
-    gVisitTime     = 0;
-    gDetails       = false;
-    memset(gHashTable, 0, sizeof(Tree) * kHashTableSize);
+    ++gSession;
+    gSerialCounter  = 0;
+    gVisitTime      = 0;
+    gDetails        = false;
+    gHashTableCount = 0;
+    delete[] gHashTable;
+    gHashTableSize = kInitialHashTableSize;
+    gHashTable     = new Tree[gHashTableSize];
+    memset(gHashTable, 0, sizeof(Tree) * gHashTableSize);
 }
 
 // if t has a node of type int, return it, or float, return casted to int, otherwise error
-LIBFAUST_API int tree2int(Tree t)
+TLIB_API int tree2int(Tree t)
 {
     double x;
     int    i;
@@ -224,7 +370,7 @@ LIBFAUST_API int tree2int(Tree t)
     if (isInt(t->node(), &i)) {
         // nothing to do
     } else if (isDouble(t->node(), &x)) {
-        i = int(x);
+        i = saturatedInt(x);
     } else {
         ERROR("ERROR : the parameter must be an integer constant numerical expression : ", t);
     }
@@ -232,7 +378,7 @@ LIBFAUST_API int tree2int(Tree t)
 }
 
 // if t has a node of type int, return casted to double, or double, return it, otherwise error
-LIBFAUST_API double tree2double(Tree t)
+TLIB_API double tree2double(Tree t)
 {
     double x;
     int    i;
@@ -248,7 +394,7 @@ LIBFAUST_API double tree2double(Tree t)
 }
 
 // if t has a node of type symbol, return its name otherwise error
-LIBFAUST_API const char* tree2str(Tree t)
+TLIB_API const char* tree2str(Tree t)
 {
     Sym s;
     if (!isSym(t->node(), &s)) {
@@ -346,7 +492,7 @@ bool isTree(const Tree& t, const Node& n, Tree& a, Tree& b, Tree& c, Tree& d, Tr
 }
 
 // Support for symbol user data
-LIBFAUST_API void* getUserData(Tree t)
+TLIB_API void* getUserData(Tree t)
 {
     Sym s;
     if (isSym(t->node(), &s)) {
@@ -362,7 +508,10 @@ LIBFAUST_API void* getUserData(Tree t)
  */
 void CTree::exportProperties(vector<Tree>& keys, vector<Tree>& values)
 {
-    for (const auto& it : fProperties) {
+    if (!fProperties) {
+        return;
+    }
+    for (const auto& it : *fProperties) {
         keys.push_back(it.first);
         values.push_back(it.second);
     }

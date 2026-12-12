@@ -3,16 +3,16 @@
  Copyright (C) 2012-2024 GRAME, Centre National de Creation Musicale
  ---------------------------------------------------------------------
  This Architecture section is free software; you can redistribute it
- and/or modify it under the terms of the GNU General Public License
- as published by the Free Software Foundation; either version 3 of
+ and/or modify it under the terms of the GNU Lesser General Public License
+ as published by the Free Software Foundation; either version 2.1 of
  the License, or (at your option) any later version.
  
  This program is distributed in the hope that it will be useful,
  but WITHOUT ANY WARRANTY; without even the implied warranty of
  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- GNU General Public License for more details.
+ GNU Lesser General Public License for more details.
  
- You should have received a copy of the GNU General Public License
+ You should have received a copy of the GNU Lesser General Public License
  along with this program; If not, see <http://www.gnu.org/licenses/>.
  
  EXCEPTION : As a special exception, you may create a larger work
@@ -28,6 +28,7 @@
 //===================
 // Faust DSP Factory
 //===================
+#include <algorithm>
 #include <iostream>
 #include <fstream>
 #include <sstream>
@@ -40,7 +41,7 @@
 // FAUSTFLOAT is mandatory defined as double 
 #define FAUSTFLOAT double
 
-#define FAUSTGEN_VERSION "1.81"
+#define FAUSTGEN_VERSION "1.90"
 
 // Possibly compile with Interp backend
 // #define INTERP_BACKEND
@@ -81,6 +82,40 @@
 
 class faustgen;
 
+// The DSP of an object when no code can be compiled, not even DEFAULT_CODE (a libfaust or an
+// LLVM that cannot compile anything): silent, with the given inputs and outputs and no control,
+// so that the object and its patch stay usable instead of dereferencing a missing factory
+class silent_dsp : public ::dsp {
+
+    private:
+
+        int fInputs;
+        int fOutputs;
+        int fSampleRate;
+
+    public:
+
+        silent_dsp(int inputs, int outputs) : fInputs(inputs), fOutputs(outputs), fSampleRate(44100) {}
+
+        int getNumInputs() override { return fInputs; }
+        int getNumOutputs() override { return fOutputs; }
+        void buildUserInterface(UI* ui_interface) override {}
+        int getSampleRate() override { return fSampleRate; }
+        void init(int sample_rate) override { instanceInit(sample_rate); }
+        void instanceInit(int sample_rate) override { instanceConstants(sample_rate); }
+        void instanceConstants(int sample_rate) override { fSampleRate = sample_rate; }
+        void instanceResetUserInterface() override {}
+        void instanceClear() override {}
+        ::dsp* clone() override { return new silent_dsp(fInputs, fOutputs); }
+        void metadata(Meta* m) override {}
+        void compute(int count, FAUSTFLOAT** inputs, FAUSTFLOAT** outputs) override
+        {
+            for (int chan = 0; chan < fOutputs; chan++) {
+                std::fill(outputs[chan], outputs[chan] + count, FAUSTFLOAT(0));
+            }
+        }
+};
+
 class faustgen_factory {
     
         typedef std::vector<std::string>::const_iterator StringVectorIt;
@@ -105,6 +140,7 @@ class faustgen_factory {
         std::set<std::string> fLibraryPath;  // Path towards the Faust libraries
         std::string fResourcePath;           // Path of the resource folder
         std::string fDrawPath;               // Path where to put SVG files
+        bool fSVGReady;                      // The SVG diagram of the current DSP is drawn
         
         std::vector<std::string> fOptions;   // Options set in the 'compileoptions' message
         
@@ -113,10 +149,10 @@ class faustgen_factory {
         std::string fName;              // Name of the DSP group
         std::string fJSON;              // JSON
         
-        std::recursive_mutex fAudioMutex;    // Mutex to protect RT audio thread when recompiling DSP
         std::recursive_mutex fUIMutex;       // Mutex to protect UI thread when recompiling DSP
     
         std::vector<std::string> fCompileOptions;   // Faust compiler options
+        int fLastVoices = 0;            // Voices of the DSP create_dsp_instance made last
         
         int fOptLevel;                  // LLVM optimization level
         sampleFormat fSampleFormat;     // Sample format in the LLVM module
@@ -157,12 +193,25 @@ class faustgen_factory {
         // Load library paths in the dictionary
         void load_library_paths(t_dictionary* d);
     
+        // Load the 'compileoptions' options in the dictionary
+        void load_compile_options(t_dictionary* d);
+    
         // Load source code
         void load_source_code(t_dictionary* d);
     
         // Setup default Faust DSP code
         void default_source_code();
-        
+
+        // The cache key of the code compiled from fSourceCode with fOptions and fLibraryPath
+        std::string cache_key();
+
+        // Use as fBitCode the machine code compiled with the current options found in the
+        // disk cache (faustgen_cache.h), if any
+        bool restore_from_cache();
+
+        // Store in the disk cache the machine code of fDSPfactory, just compiled from source
+        void save_to_cache();
+
     public:
         
         // Create a factory bound to a named DSP group
@@ -182,6 +231,16 @@ class faustgen_factory {
         
         // Free the underlying LLVM factory
         void free_dsp_factory();
+    
+        // Compile the source to wasm, as faustwasm runs it on a phone (internal memory for a
+        // mono DSP, external memory for polyphonic voices), and write dsp-module.wasm and
+        // dsp-meta.json in 'folder'; false (and 'error' set) if it fails
+        bool write_wasm(const std::string& folder, bool poly, std::string& error);
+    
+        // The number of voices of the DSP create_dsp_instance made last (0: mono). Kept rather
+        // than found again with a dynamic_cast, which crashes on the DSPs of the LLVM backend,
+        // compiled without RTTI
+        int last_voices() { return fLastVoices; }
         
         // Release the stored source code buffer
         void free_sourcecode();
@@ -235,13 +294,16 @@ class faustgen_factory {
         // Attempt to open an existing SVG rendering of the DSP
         bool try_open_svg();
         
-        // Generate SVG files for the current DSP
+        // Open the SVG diagram of the current DSP
         void open_svg();
         
         // Remove generated SVG files
         void remove_svg();
         
-        // Compile DSP with -svg option and display the SVG files
+        // Draw the SVG diagram of the current source, without compiling it
+        bool generate_svg();
+
+        // Draw the SVG diagram if needed, then display it
         void display_svg();
         
         // Display the bundled Faust documentation
@@ -270,16 +332,8 @@ class faustgen_factory {
         // WARNING: remove_instance may delete the factory when the last client goes away.
         // Callers must not dereference the factory pointer after invoking it.
     
-        // Mutex between the audio thread and the DSP creation thread
-        // Attempt to grab the audio mutex without blocking
-        bool try_lock_audio() { return fAudioMutex.try_lock(); }
-        
-        // Block until the audio mutex is acquired
-        void lock_audio() { fAudioMutex.lock(); }
-        
-        // Release the audio mutex
-        void unlock_audio() { fAudioMutex.unlock(); }
-    
+        // The audio mutexes belong to the objects (faustgen::fAudioMutex)
+
         // Mutex between the UI thread and the DSP creation thread
         // Block until the UI mutex is acquired
         void lock_ui() { fUIMutex.lock(); }

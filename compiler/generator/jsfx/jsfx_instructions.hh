@@ -22,7 +22,13 @@
 #ifndef _JSFX_INSTRUCTIONS_H
 #define _JSFX_INSTRUCTIONS_H
 
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <regex>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 
@@ -32,6 +38,39 @@
 inline std::string inlineInt32(double fnum)
 {
     return std::to_string(int((fnum > 2147483648.) ? (fnum - 4294967296.) : fnum));
+}
+
+// A real constant as a JSFX literal. EEL2 reads neither exponents (9.58738e-05) nor suffixes
+// (0.5f), so the number is written in fixed notation, with as many decimals as it takes to read
+// back the same value: a fixed count of decimals keeps too few significant digits for a small
+// number (1/111 written 0.0090090090090090 times 111 truncates to 0, not 1).
+// 'is_float' asks for the same float back (-single), otherwise the same double.
+inline std::string inlineReal(double fnum, bool is_float)
+{
+    if (!std::isfinite(fnum)) {
+        std::ostringstream out;
+        out << fnum;
+        return out.str();
+    }
+    // Shortest scientific form that reads back as the same number: its significant digits
+    int  digits = is_float ? 9 : 17;
+    char sci[64];
+    for (int p = 1; p <= digits; p++) {
+        snprintf(sci, sizeof(sci), "%.*e", p - 1, fnum);
+        if (is_float ? (std::strtof(sci, nullptr) == float(fnum))
+                     : (std::strtod(sci, nullptr) == fnum)) {
+            digits = p;
+            break;
+        }
+    }
+    // The same digits in fixed notation, with at least one decimal
+    int exponent = std::atoi(strchr(sci, 'e') + 1);
+    int decimals = std::max(1, digits - 1 - exponent);
+    int size     = snprintf(nullptr, 0, "%.*f", decimals, fnum);
+    std::string res(size + 1, '\0');
+    snprintf(&res[0], res.size(), "%.*f", decimals, fnum);
+    res.resize(size);
+    return res;
 }
 
 inline bool strfind(const std::string& str, const std::string& substr)
@@ -110,14 +149,14 @@ struct JSFXInitFieldsVisitor : public DispatchVisitor {
     virtual void visit(FloatArrayNumInst* inst)
     {
         for (size_t i = 0; i < inst->fNumTable.size(); i++) {
-            *fOut << fCurArray << "[" << i << "] = " << std::fixed << inst->fNumTable[i] << ";\n";
+            *fOut << fCurArray << "[" << i << "] = " << inlineReal(inst->fNumTable[i], true) << ";\n";
         }
     }
 
     virtual void visit(DoubleArrayNumInst* inst)
     {
         for (size_t i = 0; i < inst->fNumTable.size(); i++) {
-            *fOut << fCurArray << "[" << i << "] = " << std::fixed << inst->fNumTable[i] << ";\n";
+            *fOut << fCurArray << "[" << i << "] = " << inlineReal(inst->fNumTable[i], false) << ";\n";
         }
     }
 };
@@ -260,6 +299,9 @@ class JSFXInstVisitor : public TextInstVisitor {
         gFunctionSymbolTable["coshf"]  = false;
         gFunctionSymbolTable["sinhf"]  = false;
         gFunctionSymbolTable["tanhf"]  = false;
+        gFunctionSymbolTable["isnanf"]    = false;
+        gFunctionSymbolTable["isinff"]    = false;
+        gFunctionSymbolTable["copysignf"] = false;
 
         // Double version
         gFunctionSymbolTable["fabs"]      = true;
@@ -287,9 +329,12 @@ class JSFXInstVisitor : public TextInstVisitor {
         gFunctionSymbolTable["acosh"] = false;
         gFunctionSymbolTable["asinh"] = false;
         gFunctionSymbolTable["atanh"] = false;
-        gFunctionSymbolTable["coshf"] = false;
+        gFunctionSymbolTable["cosh"]  = false;
         gFunctionSymbolTable["sinh"]  = false;
         gFunctionSymbolTable["tanh"]  = false;
+        gFunctionSymbolTable["isnan"]    = false;
+        gFunctionSymbolTable["isinf"]    = false;
+        gFunctionSymbolTable["copysign"] = false;
 
         // Quad version
         gFunctionSymbolTable["fabsl"]      = false;
@@ -320,6 +365,9 @@ class JSFXInstVisitor : public TextInstVisitor {
         gFunctionSymbolTable["coshl"]  = false;
         gFunctionSymbolTable["sinhl"]  = false;
         gFunctionSymbolTable["tanhl"]  = false;
+        gFunctionSymbolTable["isnanl"]    = false;
+        gFunctionSymbolTable["isinfl"]    = false;
+        gFunctionSymbolTable["copysignl"] = false;
 
         // Polymath mapping int version
         gPolyMathLibTable["abs"]   = "abs";
@@ -334,7 +382,7 @@ class JSFXInstVisitor : public TextInstVisitor {
         gPolyMathLibTable["acosf"]      = "acos";
         gPolyMathLibTable["asinf"]      = "asin";
         gPolyMathLibTable["atanf"]      = "atan";
-        gPolyMathLibTable["atan2f"]     = "atan";
+        gPolyMathLibTable["atan2f"]     = "atan2";
         gPolyMathLibTable["ceilf"]      = "ceil";
         gPolyMathLibTable["cosf"]       = "cos";
         gPolyMathLibTable["expf"]       = "exp";
@@ -353,8 +401,7 @@ class JSFXInstVisitor : public TextInstVisitor {
         gPolyMathLibTable["sqrtf"]      = "sqrt";
         gPolyMathLibTable["tanf"]       = "tan";
 
-        // Hyperbolic - Not available in JSFX yet
-        /*
+        // Hyperbolic - not native in JSFX, defined in the generated code
         gPolyMathLibTable["acoshf"]     = "acosh";
         gPolyMathLibTable["asinhf"]     = "asinh";
         gPolyMathLibTable["atanhf"]     = "atanh";
@@ -362,10 +409,10 @@ class JSFXInstVisitor : public TextInstVisitor {
         gPolyMathLibTable["sinhf"]      = "sinh";
         gPolyMathLibTable["tanhf"]      = "tanh";
 
-        gPolyMathLibTable["isnanf"]     = "isnan";
-        gPolyMathLibTable["isinff"]     = "isinf";
-        gPolyMathLibTable["copysignf"]  = "copysign";
-        */
+        // Not native in JSFX, defined in the generated code
+        gPolyMathLibTable["isnanf"]    = "isnan";
+        gPolyMathLibTable["isinff"]    = "isinf";
+        gPolyMathLibTable["copysignf"] = "copysign";
 
         // Polymath mapping double version
         gPolyMathLibTable["max_"] = "max";
@@ -375,7 +422,7 @@ class JSFXInstVisitor : public TextInstVisitor {
         gPolyMathLibTable["acos"]      = "acos";
         gPolyMathLibTable["asin"]      = "asin";
         gPolyMathLibTable["atan"]      = "atan";
-        gPolyMathLibTable["atan2"]     = "atan";
+        gPolyMathLibTable["atan2"]     = "atan2";
         gPolyMathLibTable["ceil"]      = "ceil";
         gPolyMathLibTable["cos"]       = "cos";
         gPolyMathLibTable["exp"]       = "exp";
@@ -394,8 +441,7 @@ class JSFXInstVisitor : public TextInstVisitor {
         gPolyMathLibTable["sqrt"]      = "sqrt";
         gPolyMathLibTable["tan"]       = "tan";
 
-        // Hyperbolic - Not available in JSFX yet
-        /*
+        // Hyperbolic - not native in JSFX, defined in the generated code
         gPolyMathLibTable["acosh"]     = "acosh";
         gPolyMathLibTable["asinh"]     = "asinh";
         gPolyMathLibTable["atanh"]     = "atanh";
@@ -403,10 +449,10 @@ class JSFXInstVisitor : public TextInstVisitor {
         gPolyMathLibTable["sinh"]      = "sinh";
         gPolyMathLibTable["tanh"]      = "tanh";
 
-        gPolyMathLibTable["isnan"]     = "isnan";
-        gPolyMathLibTable["isinf"]     = "isinf";
-        gPolyMathLibTable["copysign"]  = "copysign";
-        */
+        // Not native in JSFX, defined in the generated code
+        gPolyMathLibTable["isnan"]    = "isnan";
+        gPolyMathLibTable["isinf"]    = "isinf";
+        gPolyMathLibTable["copysign"] = "copysign";
     }
 
     virtual ~JSFXInstVisitor() {}
@@ -897,9 +943,9 @@ class JSFXInstVisitor : public TextInstVisitor {
 
     virtual void visit(Int64NumInst* inst) { *fOut << inlineInt32(inst->fNum); }
 
-    virtual void visit(FloatNumInst* inst) { *fOut << std::fixed << inst->fNum; }
+    virtual void visit(FloatNumInst* inst) { *fOut << inlineReal(inst->fNum, true); }
 
-    virtual void visit(DoubleNumInst* inst) { *fOut << std::fixed << inst->fNum; }
+    virtual void visit(DoubleNumInst* inst) { *fOut << inlineReal(inst->fNum, false); }
 
     virtual void visit(Int32ArrayNumInst* inst)
     {
@@ -915,7 +961,7 @@ class JSFXInstVisitor : public TextInstVisitor {
     {
         char sep = '[';
         for (size_t i = 0; i < inst->fNumTable.size(); i++) {
-            *fOut << sep << std::fixed << inst->fNumTable[i];
+            *fOut << sep << inlineReal(inst->fNumTable[i], true);
             sep = ',';
         }
         *fOut << ']';
@@ -925,7 +971,7 @@ class JSFXInstVisitor : public TextInstVisitor {
     {
         char sep = '[';
         for (size_t i = 0; i < inst->fNumTable.size(); i++) {
-            *fOut << sep << std::fixed << inst->fNumTable[i];
+            *fOut << sep << inlineReal(inst->fNumTable[i], false);
             sep = ',';
         }
         *fOut << ']';
@@ -933,13 +979,16 @@ class JSFXInstVisitor : public TextInstVisitor {
 
     virtual void visit(BinopInst* inst)
     {
-        Typed::VarType type1 = TypingVisitor::getType(inst->fInst1);
-        Typed::VarType type2 = TypingVisitor::getType(inst->fInst2);
-
-        // Div not implemented yet for int32
-        if (isInt32Type(type1) && (isInt32Type(type2) || isInt64Type(type2))) {
-            static std::map<int, std::string> iop = {
-                {kAdd, "int32(add32("}, {kSub, "int32(sub32("}, {kMul, "int32(mul32("}};
+        // Integers are reals in JSFX: the operations that leave the integers, or whose EEL2
+        // operator is not the C one (EEL2's '%' drops the signs), call the emulation functions
+        // generated by JSFXCodeContainer::produceClass. As in the C++ backend, the type of the
+        // result decides: a comparison (a bool) minus an int is an Int32 operation.
+        if (isInt32Type(TypingVisitor::getType(inst))) {
+            static std::map<int, std::string> iop = {{kAdd, "int32(add32("},
+                                                     {kSub, "int32(sub32("},
+                                                     {kMul, "int32(mul32("},
+                                                     {kDiv, "(div32("},
+                                                     {kRem, "(rem32("}};
             if (iop.find(inst->fOpcode) != iop.end()) {
                 *fOut << iop[inst->fOpcode];
                 inst->fInst1->accept(this);
@@ -966,6 +1015,18 @@ class JSFXInstVisitor : public TextInstVisitor {
             *fOut << " ";
             inst->fInst2->accept(this);
             *fOut << ")";
+        }
+    }
+
+    // An Int32 negation wraps too: -(-2147483648) is -2147483648, as 0 - x through sub32
+    virtual void visit(NegInst* inst)
+    {
+        if (isInt32Type(TypingVisitor::getType(inst->fInst)) && inst->fWrap) {
+            *fOut << "int32(sub32(0, ";
+            inst->fInst->accept(this);
+            *fOut << "))";
+        } else {
+            TextInstVisitor::visit(inst);
         }
     }
 
@@ -1099,7 +1160,8 @@ class JSFXInstVisitor : public TextInstVisitor {
         }
         // Close brackets if opened
         if (((named->isStruct() && !isControl(named->fName) && !is_slow &&
-              !strfind(named->fName, "Rec") && !strfind(named->fName, "Vec")) ||
+              !strfind(named->fName, "Rec") && !strfind(named->fName, "Vec") &&
+              !strfind(named->fName, "IIR") && !strfind(named->fName, "IRM")) ||
              (named->isStack() && is_slow)) &&
             !isTable(named->fName)) {
             *fOut << "]";

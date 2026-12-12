@@ -36,6 +36,15 @@ class CSharpInstVisitor : public TextInstVisitor {
     static std::map<std::string, std::string> gMathLibTable;
 
    public:
+    // C# has no INFINITY: its own constants
+    virtual NonFiniteNames nonFiniteNames(bool single) const
+    {
+        return single
+                   ? NonFiniteNames{"float.PositiveInfinity", "float.NegativeInfinity", "float.NaN"}
+                   : NonFiniteNames{"double.PositiveInfinity", "double.NegativeInfinity",
+                                    "double.NaN"};
+    }
+
     using TextInstVisitor::visit;
 
     CSharpInstVisitor(std::ostream* out, int tab = 0)
@@ -74,7 +83,7 @@ class CSharpInstVisitor : public TextInstVisitor {
         gMathLibTable["max_f"]  = "(float)Math.Max";
         gMathLibTable["min_f"]  = "(float)Math.Min";
         gMathLibTable["powf"]   = "(float)Math.Pow";
-        gMathLibTable["roundf"] = "(float)Math.Round";
+        gMathLibTable["roundf"] = "RoundF";
         gMathLibTable["sinf"]   = "(float)Math.Sin";
         gMathLibTable["sinhf"]  = "(float)Math.Sinh";
         gMathLibTable["sqrtf"]  = "(float)Math.Sqrt";
@@ -92,8 +101,8 @@ class CSharpInstVisitor : public TextInstVisitor {
         gMathLibTable["sinhf"]  = "(float)Math.Sinh";
         gMathLibTable["tanhf"]  = "(float)Math.Tanh";
 
-        gMathLibTable["isnanf"] = "(float)Math.IsNan";
         // Manually implemented
+        gMathLibTable["isnanf"]    = "IsNaNF";
         gMathLibTable["isinff"]    = "IsInfinityF";
         gMathLibTable["copysignf"] = "(float)Math.CopySign";
 
@@ -114,7 +123,7 @@ class CSharpInstVisitor : public TextInstVisitor {
         gMathLibTable["max_"]  = "Math.Max";
         gMathLibTable["min_"]  = "Math.Min";
         gMathLibTable["pow"]   = "Math.Pow";
-        gMathLibTable["round"] = "Math.Round";
+        gMathLibTable["round"] = "Round";
         gMathLibTable["sin"]   = "Math.Sin";
         gMathLibTable["sinh"]  = "Math.Sinh";
         gMathLibTable["sqrt"]  = "Math.Sqrt";
@@ -132,8 +141,8 @@ class CSharpInstVisitor : public TextInstVisitor {
         gMathLibTable["sinh"]  = "Math.Sinh";
         gMathLibTable["tanh"]  = "Math.Tanh";
 
-        gMathLibTable["isnan"] = "Math.IsNan";
         // Manually implemented
+        gMathLibTable["isnan"]    = "IsNaN";
         gMathLibTable["isinf"]    = "IsInfinity";
         gMathLibTable["copysign"] = "Math.CopySign";
     }
@@ -234,8 +243,8 @@ class CSharpInstVisitor : public TextInstVisitor {
                 break;
         }
         *fOut << name << quote(inst->fLabel) << ", " << createVarAccess(inst->fZone) << ", "
-              << checkReal(inst->fInit) << ", " << checkReal(inst->fMin) << ", "
-              << checkReal(inst->fMax) << ", " << checkReal(inst->fStep) << "))";
+              << realLiteral(inst->fInit) << ", " << realLiteral(inst->fMin) << ", "
+              << realLiteral(inst->fMax) << ", " << realLiteral(inst->fStep) << "))";
         EndLine();
     }
 
@@ -255,7 +264,7 @@ class CSharpInstVisitor : public TextInstVisitor {
                 break;
         }
         *fOut << name << quote(inst->fLabel) << ", " << createVarAccess(inst->fZone) << ", "
-              << checkReal(inst->fMin) << ", " << checkReal(inst->fMax) << "))";
+              << realLiteral(inst->fMin) << ", " << realLiteral(inst->fMax) << "))";
         EndLine();
     }
 

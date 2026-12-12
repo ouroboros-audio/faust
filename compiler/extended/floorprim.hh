@@ -21,32 +21,23 @@
 
 #include <math.h>
 #include "Text.hh"
+#include "approxRound.hh"
 
 #include "floats.hh"
 #include "sigtyperules.hh"
-#include "xtended.hh"
+#include "xtendedCodegen.hh"
+#include "global.hh"
 
-class FloorPrim : public xtended {
+class FloorPrim : public xtendedCodegen {
    public:
-    FloorPrim() : xtended("floor") {}
+    FloorPrim() : xtendedCodegen("floor") {}
+    /// a primitive that computes floor too : its approximated form (FloorApproxPrim)
+    explicit FloorPrim(const char* name) : xtendedCodegen(name) {}
 
     virtual unsigned int arity() override { return 1; }
 
     virtual bool needCache() override { return true; }
 
-    virtual ::Type inferSigType(ConstTypes args) override
-    {
-        faustassert(args.size() == arity());
-        Type     t = args[0];
-        interval i = t->getInterval();
-        return castInterval(floatCast(t), gAlgebra.Floor(i));
-    }
-
-    virtual int inferSigOrder(const std::vector<int>& args) override
-    {
-        faustassert(args.size() == arity());
-        return args[0];
-    }
 
     virtual Tree computeSigOutput(const std::vector<Tree>& args) override
     {
@@ -55,15 +46,7 @@ class FloorPrim : public xtended {
         if (isNum(args[0], n)) {
             return tree(floor(double(n)));
         } else {
-            if (gGlobal->gMathApprox) {
-                // r = T(int(n)); return (r == n) ? n : (n >= 0 ? r : r - 1); }
-                Tree r = sigFloatCast(sigIntCast(args[0]));
-                return sigSelect2(sigEQ(args[0], r),
-                                  sigSelect2(sigGE(args[0], sigInt(0)), sigSub(r, sigInt(1)), r),
-                                  args[0]);
-            } else {
-                return tree(symbol(), args[0]);
-            }
+            return tree(symbol(), args[0]);
         }
     }
 
@@ -73,6 +56,8 @@ class FloorPrim : public xtended {
         faustassert(args.size() == arity());
         faustassert(types.size() == arity());
 
+        // the exact function : the approximation under -mapp is FloorApproxPrim, chosen by the
+        // computation form (computeForm.hh)
         return generateFun(container, subst("floor$0", isuffix()), args, result, types);
     }
 
@@ -94,11 +79,34 @@ class FloorPrim : public xtended {
         return subst("\\left\\lfloor {$0} \\right\\rfloor", args[0]);
     }
 
-    Tree diff(const std::vector<Tree>& args) override
-    {
-        // (floor(x))' = 0, sin(pi * x) != 0
-        return getCertifiedSigType(args[0])->nature() == kInt ? sigInt(0) : sigReal(0.0);
-    }
-
     double compute(const std::vector<Node>& args) override { return floor(args[0].getDouble()); }
 };
+
+/**
+ * floor under -mapp, where the certified interval of the operand lies inside the int32 range
+ * (approxRoundApplies) : computed from the integer conversion, the same value bit for bit
+ * there (approxRound.hh). The computation form chooses it in place of floor
+ * (computeForm.hh) ; the normal form never holds it.
+ */
+class FloorApproxPrim : public FloorPrim {
+   public:
+    FloorApproxPrim() : FloorPrim("floor_approx") {}
+
+    virtual ValueInst* generateCode(CodeContainer* container, Values& args, ::Type result,
+                                    ConstTypes types) override
+    {
+        faustassert(args.size() == arity());
+        faustassert(types.size() == arity());
+        return genApproxRound(container, args.front(), false);
+    }
+
+    virtual std::string generateCode(Klass* klass, const std::vector<std::string>& args,
+                                     ConstTypes types) override
+    {
+        faustassert(args.size() == arity());
+        faustassert(types.size() == arity());
+        klass->rememberNeedApproxRoundDef();
+        return subst("faust_floor_approx($0)", args[0]);
+    }
+};
+

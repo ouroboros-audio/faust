@@ -19,6 +19,7 @@
  ************************************************************************
  ************************************************************************/
 
+#include <algorithm>
 #include <fstream>
 
 #include "dag_instructions_compiler.hh"
@@ -202,7 +203,7 @@ void DAGInstructionsCompiler::generateCodeRecursions(Tree sig)
     Tree       id, body;
     ValueInst* code;
     // cerr << "DAGInstructionsCompiler::generateCodeRecursions( " << ppsig(sig) << " )" << endl;
-    if (getCompiledExpression(sig, code)) {
+    if (getCompiledExpression(sig, code) || fRecursionsDone.count(sig)) {
         // cerr << "** ALREADY VISITED : " << code << " ===> " << ppsig(sig) << endl;
         return;
     } else if (isRec(sig, id, body)) {
@@ -218,6 +219,11 @@ void DAGInstructionsCompiler::generateCodeRecursions(Tree sig)
         for (int i = 0; i < n; i++) {
             generateCodeRecursions(subsigs[i]);
         }
+        // Every recursion below sig is compiled now : a shared expression is walked once,
+        // not once per path that reaches it. It is marked after its walk, not before : a
+        // walk that comes back to sig through the body of one of its recursions walks it
+        // again, and compiles its other recursions inside that loop, as before.
+        fRecursionsDone.insert(sig);
     }
 }
 
@@ -279,6 +285,23 @@ ValueInst* DAGInstructionsCompiler::generateLoopCode(Tree sig)
     }
 }
 
+/**
+ * An operand that a compound definition reads twice (frac, tpt, mix, phase, the recursive
+ * mix, a Bpf). A sample-rate operand is not stored in a vector of the current loop : that
+ * vector would belong to no loop, and a loop reading the operand later would not depend
+ * on the one writing it, and could run first. Its compiled code is read twice instead, as
+ * the compiled code of any shared signal is : the same value, and a shared operand that
+ * deserves a vector already has one (generateCacheCode). A slower operand is stored at its
+ * rate, outside the loops, as in the scalar compiler.
+ */
+ValueInst* DAGInstructionsCompiler::compoundOperand(Tree x)
+{
+    if (getCertifiedSigType(x)->variability() == kSamp) {
+        return CS(x);
+    }
+    return InstructionsCompiler::compoundOperand(x);
+}
+
 ValueInst* DAGInstructionsCompiler::generateCacheCode(Tree sig, ValueInst* exp)
 {
     string       vname;
@@ -318,7 +341,14 @@ ValueInst* DAGInstructionsCompiler::generateCacheCode(Tree sig, ValueInst* exp)
         // sample-rate signal
         if (d > 0) {
             // used delayed : we need a delay line
-            getTypedNames(getCertifiedSigType(sig), "Yec", ctype, vname);
+            if (getVectorNameProperty(sig, vname)) {
+                // A recursive delay access reserved this line before its
+                // current-sample input was available. Emit the deferred write
+                // into that same line, after the recursive member's store.
+                ctype = (t->nature() == kInt) ? IB::genBasicTyped(Typed::kInt32) : genFloatType(t);
+            } else {
+                getTypedNames(t, "Yec", ctype, vname);
+            }
             Address::AccessType access;
             generateDelayLine(exp, ctype, vname, d, access, nullptr);
             setVectorNameProperty(sig, vname);
@@ -377,14 +407,38 @@ bool DAGInstructionsCompiler::needSeparateLoop(Tree sig)
     bool         b;
 
     int  i;
-    Tree x, y;
+    Tree x, y, ttb, tri, tsize, tgen, twi, tws;
 
     if (o->getMaxDelay() > 0) {
         b = true;
     } else if (verySimple(sig) || t->variability() < kSamp) {
         b = false;  // non sample computation never require a loop
-    } else if (isSigDelay(sig, x, y)) {
+    } else if ((isSigWRTbl(sig, tsize, tgen, twi, tws) && !isNil(twi)) ||
+               (isSigRDTbl(sig, ttb, tri) && isSigWRTbl(ttb, tsize, tgen, twi, tws) &&
+                !isNil(twi))) {
+        // A READ-WRITE TABLE is a per-sample recurrence : the value read at
+        // sample i is the one the same iteration writes, so the write and
+        // every read of it must stay in the SAME loop, in that order.
+        // Giving either one a loop of its own writes the whole chunk before
+        // reading any of it, and every read then sees the future : on
+        // frwtable the vectorized output leaves the scalar one at sample 0.
+        // Neither gets a loop : both are emitted where they are used, the
+        // write first, since compiling the read compiles the table.
+        //
+        // The nil write index is what separates the two kinds : a READ-ONLY
+        // table is a degenerated sigWRTbl whose 'wi' and 'ws' are nil
+        // (signals.cpp, sigReadOnlyTable). Without that test the clause also
+        // catches waveform reads, takes away a loop they legitimately own,
+        // and five hoa/physmodels tests diverge.
         b = false;
+    } else if (isSigDelay(sig, x, y)) {
+        // A delayed read is a memory access, not worth a loop of its own,
+        // unless it is shared and its delay is not a simple constant : the
+        // cache code then stores it in a block temporary, and that temporary
+        // needs a loop that owns it, so that the loops reading it depend on
+        // it. Placed in whichever loop is current, it was read by loops
+        // scheduled before that one.
+        b = (c > 1) && !verySimple(y);
     } else if (isProj(sig, &i, x)) {
         b = true;
     } else if (c > 1) {
@@ -432,19 +486,85 @@ ValueInst* DAGInstructionsCompiler::generateInput(Tree sig, int idx)
     }
 }
 
+/**
+ * exp@delay for a FIR tap in the vector loops, delay a constant : the read of the line,
+ * never cached on the FIR node
+ */
+ValueInst* DAGInstructionsCompiler::generateTapAccess(Tree exp, int delay)
+{
+    int        mxd = fOccMarkup->retrieve(exp)->getMaxDelay();
+    ValueInst* immediate;
+    string     vname = delayLineName(exp, mxd, "Yec", immediate);
+    if (immediate != nullptr) {
+        faustassert(delay == 0);
+        return immediate;
+    }
+    if (mxd == 0) {
+        return IB::genLoadArrayStackVar(vname, getCurrentLoopIndex());
+    }
+    return lineRead(vname, mxd, delay);
+}
+
+/**
+ * The value of an IIR in the vector loops : its line, which the readers read. The loop
+ * that writes it reads it back at the previous samples : it is recursive, its samples run
+ * in order (not split between the threads of -omp, not vectorized).
+ */
+ValueInst* DAGInstructionsCompiler::writeIIRLine(Tree sig, ValueInst* exp, BasicTyped* ctype, const string& vname, int mxd)
+{
+    fContainer->getCurLoop()->setRecursive();
+    return generateDelayVec(sig, exp, ctype, vname, mxd);
+}
+
+/**
+ * The sample delay ago of the vector line vname of maximum delay mxd, in the current loop
+ */
+ValueInst* DAGInstructionsCompiler::lineRead(const string& vname, int mxd, int delay)
+{
+    if (mxd < gGlobal->gMaxCopyDelay) {
+        if (delay == 0) {
+            return IB::genLoadArrayStackVar(vname, getCurrentLoopIndex());
+        }
+        FIRIndex index = getCurrentLoopIndex() - delay;
+        return IB::genLoadArrayStackVar(vname, index);
+    } else {
+        int      N         = pow2limit(mxd + gGlobal->gVecSize);
+        string   vname_idx = vname + "_idx";
+        FIRIndex index1    = getCurrentLoopIndex() + IB::genLoadStructVar(vname_idx);
+        FIRIndex index2    = index1 - delay;
+        FIRIndex index3    = index2 & (N - 1);
+        return IB::genLoadArrayStructVar(vname, index3);
+    }
+}
+
 ValueInst* DAGInstructionsCompiler::generateDelayAccess(Tree sig, Tree exp, Tree delay)
 {
-    string     vname;
-    ValueInst* code = CS(exp);  // ensure exp is compiled to have a vector name
-    int        d, mxd = fOccMarkup->retrieve(exp)->getMaxDelay();
+    string vname;
+    int    d, mxd = fOccMarkup->retrieve(exp)->getMaxDelay();
 
-    if (!getVectorNameProperty(exp, vname)) {
-        if (mxd == 0) {
-            // cerr << "it is a pure zero delay : " << code << endl;
-            return code;
-        } else {
-            cerr << "ASSERT : no vector name for : " << ppsig(exp) << endl;
-            faustassert(false);
+    if (std::find(fPendingDelayWrites.begin(), fPendingDelayWrites.end(), exp) !=
+        fPendingDelayWrites.end()) {
+        getVectorNameProperty(exp, vname);
+    } else if (!getVectorNameProperty(exp, vname) && mxd > 0 && !fUnstoredRecMembers.empty() &&
+               reachesUnstoredRecMember(exp)) {
+        // As in the scalar backend, reading past samples does not require
+        // writing the current sample first. Eagerly compiling exp here can
+        // read Rec[i] before it is stored (Freeverb's damped comb feedback).
+        // generateRec/flushPendingDelayWrites emit the write once its current
+        // recursive inputs are available. Repeated reads reuse the reservation.
+        BasicTyped* ctype;
+        getTypedNames(getCertifiedSigType(exp), "Yec", ctype, vname);
+        setVectorNameProperty(exp, vname);
+        fPendingDelayWrites.push_back(exp);
+    } else {
+        ValueInst* code = CS(exp);  // Ensure the line is compiled when it is safe.
+        if (!getVectorNameProperty(exp, vname)) {
+            if (mxd == 0) {
+                return code;
+            } else {
+                cerr << "ASSERT : no vector name for : " << ppsig(exp) << endl;
+                faustassert(false);
+            }
         }
     }
 
@@ -508,6 +628,9 @@ ValueInst* DAGInstructionsCompiler::generateDelayVec(Tree sig, ValueInst* exp, B
 
     if (verySimple(sig)) {
         return exp;
+    } else if (access == Address::kStruct) {
+        // a ring line : the current sample is at the loop index plus the index of the ring
+        return lineRead(vname, mxd, 0);
     } else {
         return IB::genLoadArrayVar(vname, access, getCurrentLoopIndex());
     }
