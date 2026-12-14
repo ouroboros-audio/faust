@@ -38,6 +38,10 @@ check statistics 0 "peak=0.5 rms=0.5 dc=0.5 finite=yes peak_at=0" --double --qui
 check skip 0 "window=8..16 (8 frames)" --double --quiet -n 16 --skip 8 --in dc $DSP/gain.dsp
 check bargraph 0 "# bargraph /filt/level=0.5" --double --quiet -n 1 $DSP/filt.dsp
 check bargraph_column 0 "frame,out0,out1,/filt/level" --double -n 1 --bargraphs $DSP/filt.dsp
+# the grid of blocks stays: the write at frame 4 cuts the block of 8, which is
+# read once whole, its peak 0.5 decayed by 0.999 seven times
+check bargraph_grid 0 "0,0.5,1.0,0.4965104825174895" --double -n 8 --block 8 --in impulse --bargraphs --at 4 pole=0 $DSP/filt.dsp
+check time_grid 0 "(256 frames in 4 blocks)" --double -n 256 --quiet --time --at 100 gain=1 $DSP/gain.dsp
 check list 0 "/filt/level" --list-params $DSP/filt.dsp
 check impulse_channel 0 "0,0.5" --double -n 1 --in impulse:1 $DSP/twice.dsp
 check silence_note 0 "every output is exactly zero" --double --quiet -n 8 --in zero $DSP/gain.dsp
@@ -111,12 +115,18 @@ check eval_note 1 "is \`--eval 'nope'\`" --double --eval 'nope' $DSP/small.lib
 check freqresp 0 "22050.0,-9.54242509439" --double --freqresp 1:22050:22050 --eval '*(0.5) : onepole(0.5)' $DSP/small.lib
 check not_homogeneous 1 "homogeneity" --double --freqresp 8 $DSP/nonlin.dsp
 check not_invariant 1 "time invariance" --double --freqresp 8 $DSP/lfo.dsp
+# a 0.5 Hz LFO on a one-pole: at its crest after 24000 frames, where 37 frames do not see it move
+check slow_lfo 1 "a shift of 37 frames did not see it change" --sr 48000 -n 48000 --settle 24000 --freqresp 4 $DSP/slow_lfo.dsp
 
 # Polyphony: the outputs are what the note wrote
 check poly_note 0 "0,440.0,1.0,1.0" --double --nvoices 1 -n 1 --note 69:127@0 $DSP/synth.dsp
 check poly_key_off 0 "4,440.0,1.0,0.0" --double --nvoices 1 -n 5 --note 69:127@0..4 $DSP/synth.dsp
 check poly_two 0 "active_voices=2" --double --nvoices 2 --quiet -n 8 --chord 60,64@0 $DSP/synth.dsp
 check poly_silent 0 "no --note or --chord" --double --nvoices 2 --quiet -n 8 $DSP/synth.dsp
+# two notes take slot 0 in turn, then a chord overflows the two voices: 67
+# steals the oldest note, 60, and the voices hold 64 + 67 (one allocation clock)
+check poly_steal_oldest 0 "1023,131.0" --double --nvoices 2 --block 64 -n 1024 --note 50@0..64 --note 52@128..192 --chord 60,64,67:100@512 $DSP/key.dsp
+check poly_stop_level 1 "the voice stop level must be in ]0, 0.01] (up to -40 dB), not 0.5" --nvoices 2 --voice-stop-level 0.5 -n 16 $DSP/synth.dsp
 check poly_broadcast 0 "peak=0.25" --double --nvoices 1 --quiet -n 8 --in dc --note 60:127@0 --set gain=0.25 --effect $DSP/gain.dsp $DSP/gain.dsp
 check jit_max 0 "12,16.0,16.0" --double -n 14 --every 1 $DSP/jit_max.dsp
 
